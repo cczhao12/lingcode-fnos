@@ -65,24 +65,17 @@ impl AppState {
     pub fn rules(&self) -> RulesFile {
         config::load_or_init_rules(&self.var)
     }
-    /// API key of the currently active model (from its own `secrets/models/<id>.key`).
+    /// API key of the currently active provider (`secrets/providers/<id>.key`).
     pub fn current_key(&self) -> Option<String> {
         let cfg = self.config_snapshot();
-        let id = if !cfg.active_model_id.trim().is_empty() {
-            cfg.active_model_id.trim().to_string()
-        } else {
-            cfg.active_model().map(|m| m.id.clone()).unwrap_or_default()
-        };
-        if id.is_empty() {
-            return None;
-        }
-        config::load_model_key(&self.var, &id)
+        let r = cfg.resolved_active()?;
+        config::load_provider_key(&self.var, &r.provider.id)
     }
-    pub fn active_model(&self) -> Option<config::ModelProfile> {
-        self.config_snapshot().active_model().cloned()
+    pub fn active_resolved(&self) -> Option<config::ResolvedModel> {
+        self.config_snapshot().resolved_active()
     }
-    pub fn model_key(&self, id: &str) -> Option<String> {
-        config::load_model_key(&self.var, id)
+    pub fn provider_key(&self, provider_id: &str) -> Option<String> {
+        config::load_provider_key(&self.var, provider_id)
     }
     pub fn set_config(&self, cfg: Config) {
         if let Ok(mut g) = self.config.write() {
@@ -179,6 +172,7 @@ fn init_dirs(app: &AppState) -> Result<(), String> {
         app.var.clone(),
         config::secrets_dir(&app.var),
         config::models_secrets_dir(&app.var),
+        config::providers_secrets_dir(&app.var),
         app.ling_home(),
         app.ling_agent(),
         app.sessions_dir(),
@@ -193,6 +187,10 @@ fn init_dirs(app: &AppState) -> Result<(), String> {
     );
     let _ = fs::set_permissions(
         config::models_secrets_dir(&app.var),
+        fs::Permissions::from_mode(0o700),
+    );
+    let _ = fs::set_permissions(
+        config::providers_secrets_dir(&app.var),
         fs::Permissions::from_mode(0o700),
     );
     let _ = fs::set_permissions(

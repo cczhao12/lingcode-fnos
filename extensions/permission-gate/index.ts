@@ -2,7 +2,9 @@
  * permission-gate extension for lingcode-fnos.
  *
  * 1) Registers the OpenAI-compatible custom provider `fnos-custom` from env vars
- *    LING_CUSTOM_BASE_URL / LING_CUSTOM_API_KEY / LING_CUSTOM_MODEL.
+ *    LING_CUSTOM_BASE_URL / LING_CUSTOM_API_KEY / LING_CUSTOM_MODEL / LING_CUSTOM_MODELS.
+ *    LING_CUSTOM_MODELS is a JSON array of all models under the active provider
+ *    (single link + single API key), each registered with text+image input support.
  * 2) Four-level permission gate controlled by LING_PERMISSION_MODE_FILE:
  *    off (default, zero overhead) / auto / smart / strict.
  *    Rules live in LING_PERMISSION_RULES_FILE (JSON).
@@ -220,25 +222,56 @@ export default function (pi: PiLike) {
   const baseUrl = process.env.LING_CUSTOM_BASE_URL || "";
   const modelId = process.env.LING_CUSTOM_MODEL || "";
   if (baseUrl && modelId) {
-    const contextWindow = parseInt(process.env.LING_CUSTOM_CONTEXT_WINDOW || "", 10) || 128000;
-    const maxTokens = parseInt(process.env.LING_CUSTOM_MAX_TOKENS || "", 10) || 8192;
+    const defaultContextWindow =
+      parseInt(process.env.LING_CUSTOM_CONTEXT_WINDOW || "", 10) || 128000;
+    const defaultMaxTokens = parseInt(process.env.LING_CUSTOM_MAX_TOKENS || "", 10) || 8192;
+    const models: Array<Record<string, unknown>> = [];
+    const seen = new Set<string>();
+    const addModel = (idRaw: unknown, nameRaw: unknown, cwRaw: unknown, mtRaw: unknown) => {
+      const id = String(idRaw || "").trim();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const cw = Number(cwRaw);
+      const mt = Number(mtRaw);
+      models.push({
+        id,
+        name: String(nameRaw || id).trim() || id,
+        reasoning: false,
+        // Enable image attachments (pasted images) for provider models.
+        input: ["text", "image"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: Number.isFinite(cw) && cw >= 4096 ? Math.floor(cw) : defaultContextWindow,
+        maxTokens: Number.isFinite(mt) && mt >= 256 ? Math.floor(mt) : defaultMaxTokens,
+      });
+    };
+    // All models of the active provider (one base URL + one API key).
+    const rawModels = process.env.LING_CUSTOM_MODELS || "";
+    if (rawModels) {
+      try {
+        const parsed = JSON.parse(rawModels);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            addModel(
+              item?.id ?? item?.model,
+              item?.name,
+              item?.contextWindow ?? item?.context_window,
+              item?.maxTokens ?? item?.max_tokens,
+            );
+          }
+        }
+      } catch {
+        // Fall through to the single-model env vars below.
+      }
+    }
+    // Backward-compatible single active model (and fallback if the list is missing).
+    addModel(modelId, modelId, defaultContextWindow, defaultMaxTokens);
     pi.registerProvider("fnos-custom", {
       name: "fnos-custom",
       baseUrl,
       // Literal value read from the child env only; never logged or persisted by the extension.
       apiKey: process.env.LING_CUSTOM_API_KEY || "",
       api: "openai-completions",
-      models: [
-        {
-          id: modelId,
-          name: modelId,
-          reasoning: false,
-          input: ["text"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow,
-          maxTokens,
-        },
-      ],
+      models,
     });
   }
 

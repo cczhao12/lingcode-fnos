@@ -513,19 +513,23 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
     }
     let cfg = app.config_snapshot();
     let epoch = app.epoch();
-    let active = cfg
-        .active_model()
-        .cloned()
-        .ok_or_else(|| "尚未配置可用模型，请先在「设置 → 模型」中添加模型".to_string())?;
-    if let Err(e) = config::validate_model_profile(&active) {
+    let resolved = cfg.resolved_active().ok_or_else(|| {
+        "尚未配置模型服务商，请先在「设置 → 模型」中添加服务商和模型".to_string()
+    })?;
+    let provider = resolved.provider;
+    let active = resolved.model;
+    if let Err(e) = config::validate_provider_model(&active) {
         return Err(format!("当前模型配置无效：{e}"));
     }
-    // Always read the active model's own key: switching models must never reuse another
-    // profile's credentials.
-    let key = config::load_model_key(&app.var, &active.id).ok_or_else(|| {
+    if let Err(e) = config::validate_base_url(&provider.base_url) {
+        return Err(format!("服务商「{}」配置无效：{e}", provider.display_name()));
+    }
+    // Endpoint + API key are provider-level: one link and one API per provider, shared by
+    // all models under it. Switching models never reuses another provider's credentials.
+    let key = config::load_provider_key(&app.var, &provider.id).ok_or_else(|| {
         format!(
-            "模型「{}」尚未配置 API Key，请先在「设置 → 模型」中填写并保存",
-            active.display_name()
+            "服务商「{}」尚未配置 API Key，请先在「设置 → 模型」中填写并保存",
+            provider.display_name()
         )
     })?;
 
@@ -577,9 +581,13 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
     cmd.env("TERM", "dumb");
     cmd.env("LING_PERMISSION_MODE_FILE", config::mode_path(&app.var));
     cmd.env("LING_PERMISSION_RULES_FILE", config::rules_path(&app.var));
-    cmd.env("LING_CUSTOM_BASE_URL", active.base_url.trim());
+    cmd.env("LING_CUSTOM_BASE_URL", provider.base_url.trim());
     cmd.env("LING_CUSTOM_API_KEY", &key);
     cmd.env("LING_CUSTOM_MODEL", active.model.trim());
+    cmd.env(
+        "LING_CUSTOM_MODELS",
+        config::Config::provider_models_env_json(&provider),
+    );
     cmd.env("LING_CUSTOM_CONTEXT_WINDOW", active.context_window.to_string());
     cmd.env("LING_CUSTOM_MAX_TOKENS", active.max_tokens.to_string());
 
@@ -620,10 +628,11 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
         gen
     };
     app_log(&format!(
-        "已启动 Ling 子进程（session={} pid={} resume={} model_profile={} model={}）",
+        "已启动 Ling 子进程（session={} pid={} resume={} provider={} model_profile={} model={}）",
         session.id,
         pid,
         resume.is_some(),
+        provider.id,
         active.id,
         active.model
     ));
@@ -1187,13 +1196,91 @@ fn make_title(message: &str) -> String {
     }
 }
 
+const MAX_PROMPT_IMAGES: usize = 4;
+const MAX_IMAGE_BASE64_LEN: usize = 7_000_000;
+
+fn normalize_prompt_images(images: Option<&Value>) -> Result<Option<Vec<Value>>, String> {
+    let Some(v) = images else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "images 必须是图片数组".to_string())?;
+    if arr.is_empty() {
+        return Ok(None);
+    }
+    if arr.len() > MAX_PROMPT_IMAGES {
+        return Err(format!("一次最多附加 {MAX_PROMPT_IMAGES} 张图片"));
+    }
+    let mut out = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("第 {} 张图片格式无效", i + 1))?;
+        let ty = obj
+            .get("type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("image");
+        if ty != "image" {
+            return Err(format!("第 {} 个附件不是图片类型", i + 1));
+        }
+        let raw_mime = obj
+            .get("mimeType")
+            .or_else(|| obj.get("mediaType"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mime = match raw_mime.as_str() {
+            "image/jpg" | "image/pjpeg" => "image/jpeg",
+            "image/png" => "image/png",
+            "image/jpeg" => "image/jpeg",
+            "image/webp" => "image/webp",
+            "image/gif" => "image/gif",
+            _ => {
+                return Err(format!(
+                    "第 {} 张图片类型不支持：{}（仅支持 PNG/JPEG/WebP/GIF）",
+                    i + 1,
+                    if raw_mime.is_empty() { "未知" } else { raw_mime.as_str() }
+                ))
+            }
+        };
+        let data = obj
+            .get("data")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        if data.is_empty() {
+            return Err(format!("第 {} 张图片内容为空", i + 1));
+        }
+        if data.len() > MAX_IMAGE_BASE64_LEN {
+            return Err(format!(
+                "第 {} 张图片过大（单张上限约 5MB）",
+                i + 1
+            ));
+        }
+        out.push(json!({
+            "type": "image",
+            "data": data,
+            "mimeType": mime,
+        }));
+    }
+    Ok(Some(out))
+}
+
 pub async fn send_prompt(
     app: &Arc<AppState>,
     session: &Arc<Session>,
     message: &str,
     behavior: Option<&str>,
+    images: Option<&Value>,
 ) -> Result<(), String> {
-    if message.trim().is_empty() {
+    let normalized_images = normalize_prompt_images(images)?;
+    let has_images = normalized_images.is_some();
+    if message.trim().is_empty() && !has_images {
         return Err("消息不能为空".into());
     }
     if message.len() > 512 * 1024 {
@@ -1212,7 +1299,15 @@ pub async fn send_prompt(
             inner.running || inner.busy,
             p.stdin.clone(),
             if need_title {
-                Some(make_title(message))
+                if message.trim().is_empty() {
+                    Some(if has_images {
+                        "图片任务".to_string()
+                    } else {
+                        "新会话".to_string()
+                    })
+                } else {
+                    Some(make_title(message))
+                }
             } else {
                 None
             },
@@ -1221,6 +1316,9 @@ pub async fn send_prompt(
 
     let id = format!("srv-prompt-{}", uuid::Uuid::new_v4());
     let mut payload = json!({"id": id, "type": "prompt", "message": message});
+    if let Some(imgs) = normalized_images {
+        payload["images"] = Value::Array(imgs);
+    }
     if busy_before {
         let b = match behavior {
             Some("steer") => "steer",

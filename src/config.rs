@@ -7,20 +7,18 @@ use std::path::{Component, Path, PathBuf};
 
 pub const ALLOW_OPTION: &str = "允许一次";
 pub const LEGACY_MODEL_ID: &str = "default";
+pub const MAX_PROVIDERS: usize = 32;
+pub const MAX_MODELS: usize = 64;
 
-/// One saved model profile. Each profile owns its endpoint, model id, context/max tokens
-/// and its own API key (stored separately under `secrets/models/<id>.key`, never here).
+/// One model under a provider. Endpoint and API key belong to the provider, so a model
+/// maps to exactly one link and one API credential.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ModelProfile {
+pub struct ProviderModel {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default = "default_preset")]
-    pub provider_preset: String,
-    #[serde(default = "default_base_url")]
-    pub base_url: String,
-    #[serde(default = "default_model")]
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_context_window")]
     pub context_window: u32,
@@ -28,22 +26,19 @@ pub struct ModelProfile {
     pub max_tokens: u32,
 }
 
-impl Default for ModelProfile {
+impl Default for ProviderModel {
     fn default() -> Self {
-        let model = default_model();
-        ModelProfile {
-            id: LEGACY_MODEL_ID.into(),
-            name: model.clone(),
-            provider_preset: default_preset(),
-            base_url: default_base_url(),
-            model,
+        ProviderModel {
+            id: String::new(),
+            name: String::new(),
+            model: String::new(),
             context_window: default_context_window(),
             max_tokens: default_max_tokens(),
         }
     }
 }
 
-impl ModelProfile {
+impl ProviderModel {
     pub fn display_name(&self) -> &str {
         let n = self.name.trim();
         if !n.is_empty() {
@@ -56,13 +51,80 @@ impl ModelProfile {
     }
 }
 
+/// One provider endpoint: exactly one base URL and one provider-level API key, with one or
+/// more selectable models.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProviderConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub models: Vec<ProviderModel>,
+}
+
+impl ProviderConfig {
+    pub fn display_name(&self) -> String {
+        let n = self.name.trim();
+        if !n.is_empty() {
+            n.to_string()
+        } else if !self.base_url.trim().is_empty() {
+            provider_name_from_url(&self.base_url)
+        } else {
+            self.id.clone()
+        }
+    }
+}
+
+/// Flattened model view used by legacy APIs/UI payloads.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ModelProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub provider_preset: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_context_window")]
+    pub context_window: u32,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+}
+
+impl Default for ModelProfile {
+    fn default() -> Self {
+        ModelProfile {
+            id: String::new(),
+            name: String::new(),
+            provider_preset: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            context_window: default_context_window(),
+            max_tokens: default_max_tokens(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedModel {
+    pub provider: ProviderConfig,
+    pub model: ProviderModel,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
-    #[serde(default = "default_preset")]
+    // Legacy mirror fields: always reflect the active provider/model for old clients.
+    #[serde(default)]
     pub provider_preset: String,
-    #[serde(default = "default_base_url")]
+    #[serde(default)]
     pub base_url: String,
-    #[serde(default = "default_model")]
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_workspace_root")]
     pub workspace_root: String,
@@ -80,24 +142,18 @@ pub struct Config {
     pub max_tokens: u32,
     #[serde(default = "default_idle_timeout_min")]
     pub idle_timeout_min: u64,
-    /// Multi-model registry. The legacy scalar fields above always mirror the active model
-    /// (`provider_preset` / `base_url` / `model` / `context_window` / `max_tokens`) so old
-    /// clients and existing config.json files keep working.
+    /// Provider registry: one link + one API key per provider, multiple models nested.
     #[serde(default)]
-    pub models: Vec<ModelProfile>,
+    pub providers: Vec<ProviderConfig>,
+    #[serde(default)]
+    pub active_provider_id: String,
     #[serde(default)]
     pub active_model_id: String,
+    /// Previous multi-model flat registry, read only for migration (never persisted).
+    #[serde(default, rename = "models", skip_serializing)]
+    pub legacy_models: Vec<ModelProfile>,
 }
 
-fn default_preset() -> String {
-    "scnet".into()
-}
-fn default_base_url() -> String {
-    "https://api.scnet.cn/api/llm/v1".into()
-}
-fn default_model() -> String {
-    "SCNet-Max".into()
-}
 fn default_workspace_root() -> String {
     "/vol1/1000/lingcode-workspaces".into()
 }
@@ -125,35 +181,48 @@ fn default_idle_timeout_min() -> u64 {
 
 impl Default for Config {
     fn default() -> Self {
-        let profile = ModelProfile::default();
+        // Deliberately no built-in/placeholder provider: fresh installs start empty and
+        // wait for the user to add a real provider endpoint + models.
         Config {
-            provider_preset: profile.provider_preset.clone(),
-            base_url: profile.base_url.clone(),
-            model: profile.model.clone(),
+            provider_preset: String::new(),
+            base_url: String::new(),
+            model: String::new(),
             workspace_root: default_workspace_root(),
             chown_target: default_chown_target(),
             memory_gib: default_memory_gib(),
             cpu_cores: default_cpu_cores(),
             approval_timeout_sec: default_approval_timeout(),
-            context_window: profile.context_window,
-            max_tokens: profile.max_tokens,
+            context_window: default_context_window(),
+            max_tokens: default_max_tokens(),
             idle_timeout_min: default_idle_timeout_min(),
-            active_model_id: profile.id.clone(),
-            models: vec![profile],
+            providers: Vec::new(),
+            active_provider_id: String::new(),
+            active_model_id: String::new(),
+            legacy_models: Vec::new(),
         }
     }
 }
 
-impl Config {
-    pub fn active_model(&self) -> Option<&ModelProfile> {
-        self.models
-            .iter()
-            .find(|m| m.id == self.active_model_id)
-            .or_else(|| self.models.first())
+pub fn normalize_base_url(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+pub fn provider_name_from_url(base_url: &str) -> String {
+    let s = base_url.trim();
+    let rest = s.split_once("://").map(|(_, r)| r).unwrap_or(s);
+    let rest = rest.trim_end_matches('/').trim();
+    if rest.is_empty() {
+        "服务商".to_string()
+    } else {
+        rest.chars().take(100).collect()
     }
 }
 
-pub fn validate_model_id(id: &str) -> bool {
+pub fn validate_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -161,8 +230,16 @@ pub fn validate_model_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn validate_base_url(base_url: &str) -> Result<(), String> {
-    let base = base_url.trim();
+pub fn validate_model_id(id: &str) -> bool {
+    validate_id(id)
+}
+
+pub fn validate_provider_id(id: &str) -> bool {
+    validate_id(id)
+}
+
+pub fn validate_base_url(raw: &str) -> Result<(), String> {
+    let base = raw.trim();
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err("API 地址必须以 http:// 或 https:// 开头".into());
     }
@@ -175,19 +252,15 @@ fn validate_base_url(base_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_model_profile(m: &ModelProfile) -> Result<(), String> {
+pub fn validate_provider_model(m: &ProviderModel) -> Result<(), String> {
     if !validate_model_id(m.id.trim()) {
         return Err("模型配置 ID 只能包含字母、数字、-、_，长度 1~64".into());
     }
-    let label = m.display_name().to_string();
-    let label = if label.is_empty() { m.id.clone() } else { label };
+    let label = m.display_name();
+    let label = if label.is_empty() { m.id.as_str() } else { label };
     if m.name.chars().count() > 100 {
         return Err("模型名称不能超过 100 字符".into());
     }
-    if m.provider_preset.trim().is_empty() || m.provider_preset.chars().count() > 64 {
-        return Err(format!("模型「{label}」的服务商预设不能为空且不超过 64 字符"));
-    }
-    validate_base_url(&m.base_url).map_err(|e| format!("模型「{label}」：{e}"))?;
     let model = m.model.trim();
     if model.is_empty() || model.len() > 200 {
         return Err(format!("模型「{label}」的模型 ID 不能为空且不超过 200 字符"));
@@ -201,122 +274,411 @@ pub fn validate_model_profile(m: &ModelProfile) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy the active model's fields onto the legacy top-level scalars (backward compatibility).
+pub fn validate_provider_config(p: &ProviderConfig) -> Result<(), String> {
+    if !validate_provider_id(p.id.trim()) {
+        return Err("服务商配置 ID 只能包含字母、数字、-、_，长度 1~64".into());
+    }
+    let name = p.display_name();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err("服务商名称不能为空且不超过 100 字符".into());
+    }
+    validate_base_url(&p.base_url).map_err(|e| format!("服务商「{name}」：{e}"))?;
+    if p.models.is_empty() {
+        return Err(format!("服务商「{name}」至少需要配置一个模型"));
+    }
+    for m in &p.models {
+        validate_provider_model(m).map_err(|e| format!("服务商「{name}」：{e}"))?;
+    }
+    Ok(())
+}
+
+impl Config {
+    pub fn find_provider(&self, provider_id: &str) -> Option<&ProviderConfig> {
+        self.providers.iter().find(|p| p.id == provider_id)
+    }
+
+    pub fn find_model(&self, model_id: &str) -> Option<ResolvedModel> {
+        if let Some(p) = self.providers.iter().find(|p| p.id == self.active_provider_id) {
+            if let Some(m) = p.models.iter().find(|m| m.id == model_id) {
+                return Some(ResolvedModel {
+                    provider: p.clone(),
+                    model: m.clone(),
+                });
+            }
+        }
+        for p in &self.providers {
+            if let Some(m) = p.models.iter().find(|m| m.id == model_id) {
+                return Some(ResolvedModel {
+                    provider: p.clone(),
+                    model: m.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn resolved_active(&self) -> Option<ResolvedModel> {
+        if let Some(p) = self.providers.iter().find(|p| p.id == self.active_provider_id) {
+            if let Some(m) = p.models.iter().find(|m| m.id == self.active_model_id) {
+                return Some(ResolvedModel {
+                    provider: p.clone(),
+                    model: m.clone(),
+                });
+            }
+        }
+        for p in &self.providers {
+            if let Some(m) = p.models.iter().find(|m| m.id == self.active_model_id) {
+                return Some(ResolvedModel {
+                    provider: p.clone(),
+                    model: m.clone(),
+                });
+            }
+        }
+        if let Some(p) = self.providers.iter().find(|p| p.id == self.active_provider_id) {
+            if let Some(m) = p.models.first() {
+                return Some(ResolvedModel {
+                    provider: p.clone(),
+                    model: m.clone(),
+                });
+            }
+        }
+        let p = self.providers.first()?;
+        let m = p.models.first()?;
+        Some(ResolvedModel {
+            provider: p.clone(),
+            model: m.clone(),
+        })
+    }
+
+    /// Flattened view of every model with its provider's endpoint/name (legacy API shape).
+    pub fn all_models(&self) -> Vec<ModelProfile> {
+        let mut out = Vec::new();
+        for p in &self.providers {
+            let pname = p.display_name();
+            for m in &p.models {
+                out.push(ModelProfile {
+                    id: m.id.clone(),
+                    name: m.display_name().to_string(),
+                    provider_preset: pname.clone(),
+                    base_url: p.base_url.clone(),
+                    model: m.model.clone(),
+                    context_window: m.context_window,
+                    max_tokens: m.max_tokens,
+                });
+            }
+        }
+        out
+    }
+
+    /// Provider models serialized for the extension env (`LING_CUSTOM_MODELS`).
+    pub fn provider_models_env_json(provider: &ProviderConfig) -> String {
+        let arr: Vec<serde_json::Value> = provider
+            .models
+            .iter()
+            .filter(|m| !m.model.trim().is_empty())
+            .map(|m| {
+                serde_json::json!({
+                    "id": m.model.trim(),
+                    "name": m.display_name(),
+                    "contextWindow": m.context_window,
+                    "maxTokens": m.max_tokens,
+                })
+            })
+            .collect();
+        serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into())
+    }
+}
+
+fn gen_id(prefix: &str, used: &HashSet<String>) -> String {
+    loop {
+        let id = format!(
+            "{}-{}",
+            prefix,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        if !used.contains(&id) {
+            return id;
+        }
+    }
+}
+
+/// Copy the active provider/model onto the legacy top-level scalars (backward compatibility).
 pub fn sync_active_mirror(c: &mut Config) -> bool {
-    let Some(a) = c.models.iter().find(|m| m.id == c.active_model_id).cloned() else {
-        return false;
-    };
     let mut changed = false;
-    if c.provider_preset != a.provider_preset {
-        c.provider_preset = a.provider_preset;
-        changed = true;
-    }
-    if c.base_url != a.base_url {
-        c.base_url = a.base_url;
-        changed = true;
-    }
-    if c.model != a.model {
-        c.model = a.model;
-        changed = true;
-    }
-    if c.context_window != a.context_window {
-        c.context_window = a.context_window;
-        changed = true;
-    }
-    if c.max_tokens != a.max_tokens {
-        c.max_tokens = a.max_tokens;
-        changed = true;
+    if let Some(r) = c.resolved_active() {
+        let pname = r.provider.display_name();
+        if c.provider_preset != pname {
+            c.provider_preset = pname;
+            changed = true;
+        }
+        if c.base_url != r.provider.base_url {
+            c.base_url = r.provider.base_url.clone();
+            changed = true;
+        }
+        if c.model != r.model.model {
+            c.model = r.model.model.clone();
+            changed = true;
+        }
+        if c.context_window != r.model.context_window {
+            c.context_window = r.model.context_window;
+            changed = true;
+        }
+        if c.max_tokens != r.model.max_tokens {
+            c.max_tokens = r.model.max_tokens;
+            changed = true;
+        }
+    } else {
+        if !c.provider_preset.is_empty() {
+            c.provider_preset.clear();
+            changed = true;
+        }
+        if !c.base_url.is_empty() {
+            c.base_url.clear();
+            changed = true;
+        }
+        if !c.model.is_empty() {
+            c.model.clear();
+            changed = true;
+        }
     }
     changed
 }
 
-/// Migrate legacy flat config (`provider_preset`/`base_url`/`model`/...) into `models`,
-/// repair IDs/active selection for persisted files and sync the legacy mirror.
-/// Returns true when anything changed and should be persisted.
+/// Migrate legacy flat configs / previous flat `models[]` into `providers[]`, repair IDs,
+/// dedupe providers by base URL and models by API model ID, repair active selection and
+/// sync the legacy mirror. Returns true when the persisted representation must be saved.
 pub fn normalize_config(c: &mut Config) -> bool {
     let mut changed = false;
-    if c.models.is_empty() {
-        let model = c.model.trim().to_string();
-        let mut preset = c.provider_preset.trim().to_string();
-        if preset.is_empty() {
-            preset = "custom".into();
-        }
-        let name = if model.is_empty() {
-            "默认模型".to_string()
-        } else {
-            model.clone()
-        };
-        c.models.push(ModelProfile {
-            id: LEGACY_MODEL_ID.to_string(),
-            name,
-            provider_preset: preset,
-            base_url: c.base_url.trim().to_string(),
-            model,
-            context_window: c.context_window,
-            max_tokens: c.max_tokens,
-        });
-        changed = true;
-    }
-    let mut used: HashSet<String> = HashSet::new();
-    for i in 0..c.models.len() {
-        let m = &mut c.models[i];
-        let before = (
-            m.id.clone(),
-            m.name.clone(),
-            m.provider_preset.clone(),
-            m.base_url.clone(),
-            m.model.clone(),
-            m.context_window,
-            m.max_tokens,
-        );
-        m.id = m.id.trim().to_string();
-        m.name = m.name.trim().to_string();
-        m.provider_preset = m.provider_preset.trim().to_string();
-        m.base_url = m.base_url.trim().to_string();
-        m.model = m.model.trim().to_string();
-        if !validate_model_id(&m.id) || used.contains(&m.id) {
-            let base = if m.id.is_empty() || !validate_model_id(&m.id) {
-                format!("model-{}", i + 1)
-            } else {
-                format!("{}-{}", m.id, i + 1)
-            };
-            let mut cand = base;
-            let mut n = i + 2;
-            while used.contains(&cand) {
-                cand = format!("model-{n}");
-                n += 1;
+
+    if c.providers.is_empty() {
+        let mut legacy: Vec<ModelProfile> = c.legacy_models.clone();
+        if legacy.is_empty() {
+            let base = normalize_base_url(&c.base_url);
+            let model = c.model.trim().to_string();
+            if !base.is_empty() || !model.is_empty() {
+                let id = if c.active_model_id.trim().is_empty() {
+                    LEGACY_MODEL_ID.to_string()
+                } else {
+                    c.active_model_id.trim().to_string()
+                };
+                let lm = ModelProfile {
+                    id,
+                    name: model.clone(),
+                    provider_preset: c.provider_preset.trim().to_string(),
+                    base_url: base,
+                    model,
+                    context_window: c.context_window,
+                    max_tokens: c.max_tokens,
+                };
+                legacy.push(lm.clone());
+                c.legacy_models = vec![lm];
             }
-            m.id = cand;
         }
-        used.insert(m.id.clone());
-        if m.provider_preset.is_empty() {
-            m.provider_preset = "custom".into();
-        }
-        if m.name.is_empty() {
-            m.name = if m.model.is_empty() {
-                m.id.clone()
-            } else {
-                m.model.clone()
-            };
-        }
-        let after = (
-            m.id.clone(),
-            m.name.clone(),
-            m.provider_preset.clone(),
-            m.base_url.clone(),
-            m.model.clone(),
-            m.context_window,
-            m.max_tokens,
-        );
-        if before != after {
-            changed = true;
+        if !legacy.is_empty() {
+            // Prefer the old active model when deduplicating identical model IDs.
+            let active_old = c.active_model_id.trim().to_string();
+            if !active_old.is_empty() {
+                if let Some(pos) = legacy
+                    .iter()
+                    .position(|m| m.id.trim() == active_old && !m.model.trim().is_empty())
+                {
+                    let item = legacy.remove(pos);
+                    legacy.insert(0, item);
+                }
+            }
+            let mut providers: Vec<ProviderConfig> = Vec::new();
+            let mut used_pids: HashSet<String> = HashSet::new();
+            let mut used_mids: HashSet<String> = HashSet::new();
+            let mut seen_actual: HashSet<String> = HashSet::new();
+            for lm in &legacy {
+                let base = normalize_base_url(&lm.base_url);
+                let actual = lm.model.trim().to_string();
+                if base.is_empty() || actual.is_empty() {
+                    changed = true;
+                    continue;
+                }
+                if !seen_actual.insert(actual.clone()) {
+                    changed = true;
+                    continue;
+                }
+                let idx = if let Some(i) = providers
+                    .iter()
+                    .position(|p| p.base_url.eq_ignore_ascii_case(&base))
+                {
+                    i
+                } else {
+                    let pid = gen_id("p", &used_pids);
+                    used_pids.insert(pid.clone());
+                    let name = provider_name_from_url(&base);
+                    providers.push(ProviderConfig {
+                        id: pid,
+                        name,
+                        base_url: base.clone(),
+                        models: Vec::new(),
+                    });
+                    providers.len() - 1
+                };
+                let mut mid = lm.id.trim().to_string();
+                if !validate_model_id(&mid) || !used_mids.insert(mid.clone()) {
+                    mid = gen_id("m", &used_mids);
+                    used_mids.insert(mid.clone());
+                }
+                let name = if lm.name.trim().is_empty() {
+                    actual.clone()
+                } else {
+                    lm.name.trim().to_string()
+                };
+                providers[idx].models.push(ProviderModel {
+                    id: mid,
+                    name,
+                    model: actual,
+                    context_window: lm.context_window,
+                    max_tokens: lm.max_tokens,
+                });
+            }
+            if !providers.is_empty() {
+                c.providers = providers;
+                if c.active_model_id.trim().is_empty() {
+                    c.active_model_id = LEGACY_MODEL_ID.to_string();
+                }
+                c.active_provider_id.clear();
+                changed = true;
+            }
         }
     }
-    if !c.models.iter().any(|m| m.id == c.active_model_id) {
-        let first = c.models.first().map(|m| m.id.clone()).unwrap_or_default();
-        if c.active_model_id != first {
-            c.active_model_id = first;
+
+    // Sanitize providers/models, merge duplicate provider URLs, dedupe IDs/model IDs.
+    let mut cleaned: Vec<ProviderConfig> = Vec::new();
+    let mut used_pids: HashSet<String> = HashSet::new();
+    let mut used_mids: HashSet<String> = HashSet::new();
+    let mut used_actual: HashSet<String> = HashSet::new();
+    for p in c.providers.drain(..) {
+        let base = normalize_base_url(&p.base_url);
+        if base.is_empty() {
             changed = true;
+            continue;
+        }
+        let mut name = p.name.trim().to_string();
+        if name.is_empty() {
+            name = provider_name_from_url(&base);
+        }
+        // Duplicate provider link: merge models into existing provider instead of duplicates.
+        if let Some(existing) = cleaned
+            .iter_mut()
+            .find(|x| x.base_url.eq_ignore_ascii_case(&base))
+        {
+            changed = true;
+            for mut m in p.models {
+                m.id = m.id.trim().to_string();
+                m.name = m.name.trim().to_string();
+                m.model = m.model.trim().to_string();
+                if m.model.is_empty() || !used_actual.insert(m.model.clone()) {
+                    continue;
+                }
+                if !validate_model_id(&m.id) || !used_mids.insert(m.id.clone()) {
+                    m.id = gen_id("m", &used_mids);
+                    used_mids.insert(m.id.clone());
+                }
+                if m.name.is_empty() {
+                    m.name = m.model.clone();
+                }
+                existing.models.push(m);
+            }
+            continue;
+        }
+        let mut pid = p.id.trim().to_string();
+        if !validate_provider_id(&pid) || !used_pids.insert(pid.clone()) {
+            pid = gen_id("p", &used_pids);
+            used_pids.insert(pid.clone());
+            changed = true;
+        }
+        let mut models: Vec<ProviderModel> = Vec::new();
+        for mut m in p.models {
+            m.id = m.id.trim().to_string();
+            m.name = m.name.trim().to_string();
+            m.model = m.model.trim().to_string();
+            if m.model.is_empty() {
+                changed = true;
+                continue;
+            }
+            if !used_actual.insert(m.model.clone()) {
+                changed = true;
+                continue;
+            }
+            if !validate_model_id(&m.id) || !used_mids.insert(m.id.clone()) {
+                m.id = gen_id("m", &used_mids);
+                used_mids.insert(m.id.clone());
+                changed = true;
+            }
+            if m.name.is_empty() {
+                m.name = m.model.clone();
+                changed = true;
+            }
+            models.push(m);
+        }
+        if models.is_empty() {
+            changed = true;
+            continue;
+        }
+        if p.id.trim() != pid || p.name.trim() != name || p.base_url.trim() != base {
+            changed = true;
+        }
+        cleaned.push(ProviderConfig {
+            id: pid,
+            name,
+            base_url: base,
+            models,
+        });
+    }
+    c.providers = cleaned;
+
+    // Repair active provider/model selection.
+    if c.providers.is_empty() {
+        if !c.active_provider_id.is_empty() {
+            c.active_provider_id.clear();
+            changed = true;
+        }
+        if !c.active_model_id.is_empty() {
+            c.active_model_id.clear();
+            changed = true;
+        }
+    } else {
+        let mut chosen: Option<(String, String)> = None;
+        if let Some(p) = c.providers.iter().find(|p| p.id == c.active_provider_id) {
+            if let Some(m) = p.models.iter().find(|m| m.id == c.active_model_id) {
+                chosen = Some((p.id.clone(), m.id.clone()));
+            }
+        }
+        if chosen.is_none() {
+            if let Some(p) = c
+                .providers
+                .iter()
+                .find(|p| p.models.iter().any(|m| m.id == c.active_model_id))
+            {
+                chosen = Some((p.id.clone(), c.active_model_id.clone()));
+            }
+        }
+        if chosen.is_none() {
+            if let Some(p) = c
+                .providers
+                .iter()
+                .find(|p| p.id == c.active_provider_id)
+                .or_else(|| c.providers.first())
+            {
+                if let Some(m) = p.models.first() {
+                    chosen = Some((p.id.clone(), m.id.clone()));
+                }
+            }
+        }
+        if let Some((pid, mid)) = chosen {
+            if c.active_provider_id != pid {
+                c.active_provider_id = pid;
+                changed = true;
+            }
+            if c.active_model_id != mid {
+                c.active_model_id = mid;
+                changed = true;
+            }
         }
     }
     if sync_active_mirror(c) {
@@ -549,35 +911,61 @@ pub fn validate_rules(r: &RulesFile) -> Result<(), String> {
 }
 
 pub fn validate_config(c: &Config) -> Result<(), String> {
-    // Legacy mirror fields must stay valid too (old clients read them).
-    validate_base_url(&c.base_url)?;
-    if c.model.trim().is_empty() || c.model.trim().len() > 200 {
-        return Err("模型 ID 不能为空且不超过 200 字符".into());
-    }
-    if !(4096..=2_000_000).contains(&c.context_window) {
-        return Err("上下文窗口需在 4096 ~ 2000000 之间".into());
-    }
-    if !(256..=131072).contains(&c.max_tokens) {
-        return Err("最大输出 tokens 需在 256 ~ 131072 之间".into());
-    }
-    if c.models.is_empty() {
-        return Err("至少需要配置一个模型".into());
-    }
-    if c.models.len() > 64 {
-        return Err("模型数量不能超过 64 个".into());
-    }
-    let mut ids = HashSet::new();
-    for m in &c.models {
-        validate_model_profile(m)?;
-        if !ids.insert(m.id.clone()) {
-            return Err(format!("模型配置 ID 重复：{}", m.id));
+    if !c.providers.is_empty() {
+        if c.providers.len() > MAX_PROVIDERS {
+            return Err(format!("服务商数量不能超过 {MAX_PROVIDERS} 个"));
         }
-    }
-    if c.active_model_id.trim().is_empty() {
-        return Err("未选择当前模型".into());
-    }
-    if !ids.contains(&c.active_model_id) {
-        return Err(format!("当前模型不存在：{}", c.active_model_id));
+        let total_models: usize = c.providers.iter().map(|p| p.models.len()).sum();
+        if total_models > MAX_MODELS {
+            return Err(format!("模型数量不能超过 {MAX_MODELS} 个"));
+        }
+        // Legacy mirror fields must stay valid (old clients read them).
+        validate_base_url(&c.base_url)?;
+        if c.model.trim().is_empty() || c.model.trim().len() > 200 {
+            return Err("模型 ID 不能为空且不超过 200 字符".into());
+        }
+        if !(4096..=2_000_000).contains(&c.context_window) {
+            return Err("上下文窗口需在 4096 ~ 2000000 之间".into());
+        }
+        if !(256..=131072).contains(&c.max_tokens) {
+            return Err("最大输出 tokens 需在 256 ~ 131072 之间".into());
+        }
+        let mut pids = HashSet::new();
+        let mut bases = HashSet::new();
+        let mut mids = HashSet::new();
+        let mut actuals = HashSet::new();
+        for p in &c.providers {
+            validate_provider_config(p)?;
+            if !pids.insert(p.id.clone()) {
+                return Err(format!("服务商配置 ID 重复：{}", p.id));
+            }
+            let base_key = normalize_base_url(&p.base_url).to_ascii_lowercase();
+            if !bases.insert(base_key) {
+                return Err(format!("API 地址已被其他服务商使用：{}", p.base_url));
+            }
+            for m in &p.models {
+                if !mids.insert(m.id.clone()) {
+                    return Err(format!("模型配置 ID 重复：{}", m.id));
+                }
+                if !actuals.insert(m.model.trim().to_string()) {
+                    return Err(format!(
+                        "模型「{}」已存在于其他配置；同一模型只能对应一个链接和一个 API",
+                        m.model.trim()
+                    ));
+                }
+            }
+        }
+        let ap = c
+            .providers
+            .iter()
+            .find(|p| p.id == c.active_provider_id)
+            .ok_or_else(|| format!("当前服务商不存在：{}", c.active_provider_id))?;
+        if !ap.models.iter().any(|m| m.id == c.active_model_id) {
+            return Err(format!(
+                "当前模型不存在或不属于当前服务商：{}",
+                c.active_model_id
+            ));
+        }
     }
     if !(0.25..=64.0).contains(&c.memory_gib) {
         return Err("内存限额需在 0.25 ~ 64 GiB 之间".into());
@@ -800,28 +1188,34 @@ pub fn load_or_init_config(var: &Path) -> Config {
     if let Ok(raw) = fs::read_to_string(&p) {
         match serde_json::from_str::<Config>(&raw) {
             Ok(mut c) => {
+                let migrating = c.providers.is_empty()
+                    && (!c.legacy_models.is_empty()
+                        || !c.base_url.trim().is_empty()
+                        || !c.model.trim().is_empty());
                 let changed = normalize_config(&mut c);
                 match validate_config(&c) {
                     Ok(()) => {
+                        if migrating {
+                            migrate_legacy_provider_keys(var, &c);
+                            c.legacy_models.clear();
+                        }
                         if changed {
                             if let Err(e) = save_config(var, &c) {
                                 eprintln!("[config] 迁移后写入 config.json 失败：{e}");
                             } else {
-                                eprintln!("[config] 已将配置迁移/规范化为多模型结构");
+                                eprintln!("[config] 已将配置迁移/规范化为服务商-多模型结构");
                             }
                         }
-                        migrate_legacy_model_key(var);
                         return c;
                     }
-                    Err(e) => eprintln!("[config] config.json 校验失败，使用默认配置：{e}"),
+                    Err(e) => eprintln!("[config] config.json 校验失败，使用空配置：{e}"),
                 }
             }
-            Err(e) => eprintln!("[config] config.json 解析失败，使用默认配置：{e}"),
+            Err(e) => eprintln!("[config] config.json 解析失败，使用空配置：{e}"),
         }
     }
     let c = Config::default();
     let _ = save_config(var, &c);
-    migrate_legacy_model_key(var);
     c
 }
 
@@ -830,7 +1224,7 @@ pub fn save_config(var: &Path, c: &Config) -> Result<(), String> {
     atomic_write(&config_path(var), &data, 0o600).map_err(|e| format!("写入 config.json 失败：{e}"))
 }
 
-/// Legacy single-key path (kept for backward compatibility / rollback).
+/// Legacy single-key path (kept read-only for one-time migration).
 pub fn load_api_key(var: &Path) -> Option<String> {
     fs::read_to_string(api_key_path(var))
         .ok()
@@ -838,94 +1232,94 @@ pub fn load_api_key(var: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Load one model's own API key. The legacy `secrets/api_key` is only ever used as a
-/// one-time migration source for the default migrated profile (`id == "default"`); once
-/// migrated (marker file present), clearing or deleting that model's key can never
-/// resurrect the legacy key, and other models never read it.
-pub fn load_model_key(var: &Path, id: &str) -> Option<String> {
-    if !validate_model_id(id) {
+pub fn providers_secrets_dir(var: &Path) -> PathBuf {
+    secrets_dir(var).join("providers")
+}
+
+pub fn provider_key_path(var: &Path, id: &str) -> PathBuf {
+    providers_secrets_dir(var).join(format!("{id}.key"))
+}
+
+/// Load a provider's API key. After migration there is no fallback to old per-model or
+/// legacy single-key files, so clearing a provider key never resurrects old credentials.
+pub fn load_provider_key(var: &Path, id: &str) -> Option<String> {
+    if !validate_provider_id(id) {
         return None;
     }
-    if let Ok(s) = fs::read_to_string(model_key_path(var, id)) {
-        let t = s.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
+    fs::read_to_string(provider_key_path(var, id))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_provider_key(var: &Path, id: &str, key: &str) -> Result<(), String> {
+    if !validate_provider_id(id) {
+        return Err("服务商配置 ID 不合法，无法保存 API Key".into());
+    }
+    let dir = providers_secrets_dir(var);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建服务商密钥目录失败：{e}"))?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let p = provider_key_path(var, id);
+    if key.trim().is_empty() {
+        let _ = fs::remove_file(&p);
+        return Ok(());
+    }
+    atomic_write(&p, key.trim().as_bytes(), 0o600)
+        .map_err(|e| format!("写入服务商 API Key 文件失败：{e}"))
+}
+
+pub fn delete_provider_key(var: &Path, id: &str) {
+    if !validate_provider_id(id) {
+        return;
+    }
+    let _ = fs::remove_file(provider_key_path(var, id));
+}
+
+fn read_old_model_key(var: &Path, old_model_id: &str) -> Option<String> {
+    if validate_model_id(old_model_id) {
+        if let Ok(s) = fs::read_to_string(model_key_path(var, old_model_id)) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
         }
     }
-    if id == LEGACY_MODEL_ID && !legacy_key_migrated(var) {
+    if old_model_id == LEGACY_MODEL_ID {
         if let Some(k) = load_api_key(var) {
-            if save_model_key(var, id, &k).is_ok() {
-                let _ = atomic_write(&legacy_key_marker(var), b"1\n", 0o600);
-            }
             return Some(k);
         }
     }
     None
 }
 
-fn legacy_key_marker(var: &Path) -> PathBuf {
-    secrets_dir(var).join(".legacy_key_migrated")
-}
-
-fn legacy_key_migrated(var: &Path) -> bool {
-    legacy_key_marker(var).exists()
-}
-
-pub fn save_model_key(var: &Path, id: &str, key: &str) -> Result<(), String> {
-    if !validate_model_id(id) {
-        return Err("模型配置 ID 不合法，无法保存 API Key".into());
-    }
-    let dir = models_secrets_dir(var);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建模型密钥目录失败：{e}"))?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    let p = model_key_path(var, id);
-    if key.trim().is_empty() {
-        let _ = fs::remove_file(&p);
-        return Ok(());
-    }
-    atomic_write(&p, key.trim().as_bytes(), 0o600)
-        .map_err(|e| format!("写入模型 API Key 文件失败：{e}"))
-}
-
-pub fn delete_model_key(var: &Path, id: &str) {
-    if !validate_model_id(id) {
-        return;
-    }
-    let _ = fs::remove_file(model_key_path(var, id));
-    if id == LEGACY_MODEL_ID {
-        let _ = fs::remove_file(api_key_path(var));
-    }
-}
-
-/// On startup, copy an existing legacy `secrets/api_key` into the migrated default
-/// profile's own key file. Never overwrites an existing per-model key.
-pub fn migrate_legacy_model_key(var: &Path) {
-    if legacy_key_migrated(var) {
-        return;
-    }
-    let dst = model_key_path(var, LEGACY_MODEL_ID);
-    if dst.exists() {
-        let _ = atomic_write(&legacy_key_marker(var), b"1\n", 0o600);
-        return;
-    }
-    if let Some(k) = load_api_key(var) {
-        if save_model_key(var, LEGACY_MODEL_ID, &k).is_ok() {
-            let _ = atomic_write(&legacy_key_marker(var), b"1\n", 0o600);
+/// One-time migration: copy the old per-model/default key into `secrets/providers/<pid>.key`.
+/// The old files are left untouched for rollback, but new runtime code never falls back to them.
+pub fn migrate_legacy_provider_keys(var: &Path, c: &Config) {
+    for p in &c.providers {
+        let dst = provider_key_path(var, &p.id);
+        if dst.exists() {
+            continue;
+        }
+        let mut chosen: Option<String> = None;
+        if p.id == c.active_provider_id {
+            if let Some(am) = p.models.iter().find(|m| m.id == c.active_model_id) {
+                chosen = read_old_model_key(var, &am.id);
+            }
+        }
+        if chosen.is_none() {
+            for m in &p.models {
+                if let Some(k) = read_old_model_key(var, &m.id) {
+                    chosen = Some(k);
+                    break;
+                }
+            }
+        }
+        if let Some(k) = chosen {
+            if let Err(e) = save_provider_key(var, &p.id, &k) {
+                eprintln!("[config] 迁移服务商 API Key 失败（{}）：{e}", p.id);
+            }
         }
     }
-}
-
-#[allow(dead_code)]
-pub fn save_api_key(var: &Path, key: &str) -> Result<(), String> {
-    let dir = secrets_dir(var);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 secrets 目录失败：{e}"))?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    if key.trim().is_empty() {
-        let _ = fs::remove_file(api_key_path(var));
-        return Ok(());
-    }
-    atomic_write(&api_key_path(var), key.trim().as_bytes(), 0o600)
-        .map_err(|e| format!("写入 API Key 文件失败：{e}"))
 }
 
 pub fn load_or_init_mode(var: &Path) -> String {
@@ -1119,16 +1513,90 @@ mod tests {
         assert!(validate_rules(&wl).is_ok());
     }
 
+    fn sample_config() -> Config {
+        let mut c = Config::default();
+        c.providers.push(ProviderConfig {
+            id: "p-test".into(),
+            name: "example.test".into(),
+            base_url: "https://api.example.test/v1".into(),
+            models: vec![
+                ProviderModel {
+                    id: "m-a".into(),
+                    name: "Model A".into(),
+                    model: "model-a".into(),
+                    context_window: 50000,
+                    max_tokens: 2048,
+                },
+                ProviderModel {
+                    id: "m-b".into(),
+                    name: "Model B".into(),
+                    model: "model-b".into(),
+                    context_window: 64000,
+                    max_tokens: 4096,
+                },
+            ],
+        });
+        c.active_provider_id = "p-test".into();
+        c.active_model_id = "m-b".into();
+        sync_active_mirror(&mut c);
+        c
+    }
+
     #[test]
     fn config_validation() {
-        let c = Config::default();
+        // Fresh default is intentionally empty (no placeholder provider).
+        let empty = Config::default();
+        assert!(empty.providers.is_empty());
+        assert!(validate_config(&empty).is_ok());
+
+        let c = sample_config();
         assert!(validate_config(&c).is_ok());
+        assert_eq!(c.model, "model-b");
+        assert_eq!(c.context_window, 64000);
+
         let mut bad = c.clone();
-        bad.base_url = "ftp://x".into();
+        bad.providers[0].base_url = "ftp://x".into();
         assert!(validate_config(&bad).is_err());
         let mut bad2 = c.clone();
         bad2.memory_gib = 0.0;
         assert!(validate_config(&bad2).is_err());
+    }
+
+    #[test]
+    fn provider_duplicate_url_and_duplicate_model_rejected() {
+        let mut c = sample_config();
+        let mut dup_provider = c.providers[0].clone();
+        dup_provider.id = "p-dup".into();
+        dup_provider.models = vec![ProviderModel {
+            id: "m-c".into(),
+            name: "Model C".into(),
+            model: "model-c".into(),
+            context_window: 32000,
+            max_tokens: 1024,
+        }];
+        c.providers.push(dup_provider);
+        assert!(validate_config(&c).is_err(), "same base_url provider must be rejected");
+
+        let mut c2 = sample_config();
+        let mut dup_model = c2.providers[0].models[0].clone();
+        dup_model.id = "m-dup".into();
+        c2.providers[0].models.push(dup_model);
+        assert!(validate_config(&c2).is_err(), "same model id/API must map to one config");
+
+        let mut c3 = sample_config();
+        c3.providers.push(ProviderConfig {
+            id: "p-other".into(),
+            name: "other.test".into(),
+            base_url: "https://other.test/v1".into(),
+            models: vec![ProviderModel {
+                id: "m-x".into(),
+                name: "Duplicate API model".into(),
+                model: "model-a".into(),
+                context_window: 50000,
+                max_tokens: 2048,
+            }],
+        });
+        assert!(validate_config(&c3).is_err(), "same API model cannot exist under two providers");
     }
 
     #[test]
@@ -1138,90 +1606,119 @@ mod tests {
     }
 
     #[test]
-    fn legacy_config_migrates_to_single_model() {
+    fn legacy_scalar_config_migrates_to_provider() {
         let mut c = Config::default();
-        c.models.clear();
-        c.active_model_id.clear();
         c.provider_preset = "modelscope".into();
-        c.base_url = "https://api-inference.modelscope.cn/v1".into();
+        c.base_url = "https://api-inference.modelscope.cn/v1/".into();
         c.model = "deepseek-ai/DeepSeek-V4.1-Flash-1214".into();
         c.context_window = 100000;
         c.max_tokens = 10000;
+        c.active_model_id = "default".into();
         assert!(normalize_config(&mut c));
-        assert_eq!(c.models.len(), 1);
-        assert_eq!(c.models[0].id, LEGACY_MODEL_ID);
-        assert_eq!(c.active_model_id, LEGACY_MODEL_ID);
-        assert_eq!(c.models[0].base_url, c.base_url);
-        assert_eq!(c.models[0].model, c.model);
-        assert_eq!(c.models[0].context_window, 100000);
-        assert_eq!(c.models[0].max_tokens, 10000);
+        assert_eq!(c.providers.len(), 1);
+        assert_eq!(c.providers[0].base_url, "https://api-inference.modelscope.cn/v1");
+        assert_eq!(c.providers[0].name, "api-inference.modelscope.cn/v1");
+        assert_eq!(c.providers[0].models.len(), 1);
+        assert_eq!(c.providers[0].models[0].id, "default");
+        assert_eq!(c.providers[0].models[0].model, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert_eq!(c.active_provider_id, c.providers[0].id);
+        assert_eq!(c.active_model_id, "default");
+        assert_eq!(c.model, c.providers[0].models[0].model);
         assert!(validate_config(&c).is_ok());
     }
 
     #[test]
-    fn multi_model_validation_and_active_repair() {
+    fn legacy_flat_models_group_by_base_url_and_dedupe() {
         let mut c = Config::default();
-        let mut b = c.models[0].clone();
-        b.id = "scnet-fast".into();
-        b.name = "SCNet Fast".into();
-        b.model = "GLM-5.3-Flash".into();
-        b.context_window = 64000;
-        b.max_tokens = 4096;
-        c.models.push(b);
-        assert!(validate_config(&c).is_ok());
-        // Same provider (scnet/base_url) with two different models is allowed.
-        assert_eq!(c.models.iter().filter(|m| m.provider_preset == "scnet").count(), 2);
-        // Unknown active id is repaired to the first model on normalize.
-        c.active_model_id = "missing".into();
-        assert!(validate_config(&c).is_err());
+        c.active_model_id = "mA".into();
+        c.legacy_models = vec![
+            ModelProfile {
+                id: "mA".into(),
+                name: "Model A".into(),
+                provider_preset: "scnet".into(),
+                base_url: "https://one.example/v1/".into(),
+                model: "shared-model".into(),
+                context_window: 50000,
+                max_tokens: 2048,
+            },
+            ModelProfile {
+                id: "mB".into(),
+                name: "Model B".into(),
+                provider_preset: "scnet".into(),
+                base_url: "https://one.example/v1".into(),
+                model: "other-model".into(),
+                context_window: 64000,
+                max_tokens: 4096,
+            },
+            ModelProfile {
+                id: "mC".into(),
+                name: "Duplicate A on another link".into(),
+                provider_preset: "other".into(),
+                base_url: "https://two.example/v1".into(),
+                model: "shared-model".into(),
+                context_window: 50000,
+                max_tokens: 2048,
+            },
+        ];
         assert!(normalize_config(&mut c));
-        assert_eq!(c.active_model_id, LEGACY_MODEL_ID);
+        assert_eq!(c.providers.len(), 1, "same base URL must not create duplicate providers");
+        assert_eq!(c.providers[0].models.len(), 2);
+        assert_eq!(c.providers[0].models[0].model, "shared-model");
+        assert_eq!(c.providers[0].models[1].model, "other-model");
+        assert_eq!(c.active_model_id, "mA");
+        assert_eq!(c.active_provider_id, c.providers[0].id);
         assert!(validate_config(&c).is_ok());
+
+        // Unknown active model is repaired to the first model.
+        let mut c2 = sample_config();
+        c2.active_model_id = "missing".into();
+        assert!(validate_config(&c2).is_err());
+        assert!(normalize_config(&mut c2));
+        assert_eq!(c2.active_model_id, c2.providers[0].models[0].id);
+        assert!(validate_config(&c2).is_ok());
     }
 
     #[test]
-    fn model_profile_validation_cases() {
-        let mut m = ModelProfile::default();
-        assert!(validate_model_profile(&m).is_ok());
-        m.id = "../evil".into();
-        assert!(validate_model_profile(&m).is_err());
-        let mut bad = ModelProfile::default();
-        bad.base_url = "ftp://x".into();
-        assert!(validate_model_profile(&bad).is_err());
-        let mut bad = ModelProfile::default();
-        bad.model = "".into();
-        assert!(validate_model_profile(&bad).is_err());
-        let mut bad = ModelProfile::default();
-        bad.context_window = 1024;
-        assert!(validate_model_profile(&bad).is_err());
-        let mut bad = ModelProfile::default();
-        bad.max_tokens = 999999;
-        assert!(validate_model_profile(&bad).is_err());
-        let mut c = Config::default();
-        let mut dup = c.models[0].clone();
-        dup.model = "GLM-5.3-Flash".into();
-        c.models.push(dup);
-        assert!(validate_config(&c).is_err(), "duplicate model ids must be rejected");
-    }
-
-    #[test]
-    fn per_model_keys_are_isolated_and_legacy_migrates() {
+    fn provider_key_storage_and_legacy_migration() {
         let dir = std::env::temp_dir().join(format!("ling-key-test-{}", uuid::Uuid::new_v4().simple()));
         let _ = fs::create_dir_all(&dir);
-        save_api_key(&dir, "legacy-key-123").unwrap();
-        migrate_legacy_model_key(&dir);
-        assert_eq!(load_model_key(&dir, LEGACY_MODEL_ID).as_deref(), Some("legacy-key-123"));
-        assert_eq!(load_model_key(&dir, "other-model"), None);
-        save_model_key(&dir, "other-model", "other-key-456").unwrap();
-        assert_eq!(load_model_key(&dir, "other-model").as_deref(), Some("other-key-456"));
-        assert_eq!(load_model_key(&dir, LEGACY_MODEL_ID).as_deref(), Some("legacy-key-123"));
-        delete_model_key(&dir, "other-model");
-        assert_eq!(load_model_key(&dir, "other-model"), None);
-        assert_eq!(load_model_key(&dir, LEGACY_MODEL_ID).as_deref(), Some("legacy-key-123"));
-        // Clearing the default model's key after migration must not resurrect secrets/api_key.
-        save_model_key(&dir, LEGACY_MODEL_ID, "").unwrap();
-        migrate_legacy_model_key(&dir);
-        assert_eq!(load_model_key(&dir, LEGACY_MODEL_ID), None);
+        // Simulate old per-model key files.
+        fs::create_dir_all(models_secrets_dir(&dir)).unwrap();
+        atomic_write(&model_key_path(&dir, "default"), b"legacy-key-123", 0o600).unwrap();
+        atomic_write(&model_key_path(&dir, "m-b"), b"other-key-456", 0o600).unwrap();
+        let mut c = Config::default();
+        c.legacy_models = vec![
+            ModelProfile {
+                id: "default".into(),
+                name: "A".into(),
+                provider_preset: "scnet".into(),
+                base_url: "https://one.example/v1".into(),
+                model: "model-a".into(),
+                context_window: 50000,
+                max_tokens: 2048,
+            },
+            ModelProfile {
+                id: "m-b".into(),
+                name: "B".into(),
+                provider_preset: "scnet".into(),
+                base_url: "https://one.example/v1".into(),
+                model: "model-b".into(),
+                context_window: 64000,
+                max_tokens: 4096,
+            },
+        ];
+        c.active_model_id = "m-b".into();
+        normalize_config(&mut c);
+        assert_eq!(c.providers.len(), 1);
+        migrate_legacy_provider_keys(&dir, &c);
+        assert_eq!(load_provider_key(&dir, &c.providers[0].id).as_deref(), Some("other-key-456"));
+        // Clearing provider key does not fall back to old files.
+        save_provider_key(&dir, &c.providers[0].id, "").unwrap();
+        assert_eq!(load_provider_key(&dir, &c.providers[0].id), None);
+        save_provider_key(&dir, &c.providers[0].id, "provider-key").unwrap();
+        assert_eq!(load_provider_key(&dir, &c.providers[0].id).as_deref(), Some("provider-key"));
+        delete_provider_key(&dir, &c.providers[0].id);
+        assert_eq!(load_provider_key(&dir, &c.providers[0].id), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

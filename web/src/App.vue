@@ -57,6 +57,32 @@ const SUGGESTIONS = [
   },
 ];
 
+interface PendingImage {
+  id: number;
+  name: string;
+  mimeType: string;
+  data: string;
+  previewUrl: string;
+  size: number;
+}
+
+const MAX_PENDING_IMAGES = 4;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+function normalizeImageMime(raw: string): string {
+  const t = (raw || "").toLowerCase().trim();
+  if (t === "image/jpg" || t === "image/pjpeg") return "image/jpeg";
+  return t;
+}
+
+function imageExt(mime: string): string {
+  if (mime === "image/jpeg") return "jpg";
+  if (mime === "image/webp") return "webp";
+  if (mime === "image/gif") return "gif";
+  return "png";
+}
+
 // ---------- core state (unchanged data flow) ----------
 const me = ref<any>(null);
 const configPayload = ref<ConfigPayload | null>(null);
@@ -73,6 +99,8 @@ const permissionMode = ref<PermissionMode>("off");
 const connected = ref(false);
 const connState = ref<"connecting" | "connected" | "reconnecting" | "offline">("connecting");
 const input = ref("");
+const pendingImages = ref<PendingImage[]>([]);
+const imageInputEl = ref<HTMLInputElement | null>(null);
 const steer = ref(false);
 const toasts = ref<{ id: number; text: string; type: "info" | "error" | "ok" }[]>([]);
 const nowMs = ref(Date.now());
@@ -91,19 +119,44 @@ let streamingKey: number | null = null;
 let toastSeq = 0;
 let clockTimer: number | null = null;
 let closingIntentionally = false;
+let imageSeq = 0;
 
-const models = computed(() => configPayload.value?.models || configPayload.value?.config.models || []);
+const providers = computed(() => configPayload.value?.providers || configPayload.value?.config.providers || []);
+const activeProviderId = computed(
+  () => configPayload.value?.active_provider_id || configPayload.value?.config.active_provider_id || ""
+);
+const providersTotalModels = computed(() =>
+  providers.value.reduce((n, p) => n + (p.models?.length || 0), 0)
+);
+const activeProvider = computed(
+  () =>
+    providers.value.find((p) => p.id === activeProviderId.value) ||
+    configPayload.value?.active_provider ||
+    null
+);
 const activeModelId = computed(
   () => configPayload.value?.active_model_id || configPayload.value?.config.active_model_id || ""
 );
 const activeModel = computed(
-  () => models.value.find((m) => m.id === activeModelId.value) || configPayload.value?.active_model || null
+  () =>
+    configPayload.value?.active_model ||
+    providers.value.flatMap((p) => p.models || []).find((m) => m.id === activeModelId.value) ||
+    null
 );
 const currentModel = computed(
   () => activeModel.value?.name || activeModel.value?.model || configPayload.value?.config.model || "未配置模型"
 );
+const currentProviderName = computed(
+  () =>
+    activeProvider.value?.name ||
+    activeModel.value?.provider_name ||
+    configPayload.value?.config.provider_preset ||
+    ""
+);
 const modelMenuOpen = ref(false);
 const modelSwitching = ref("");
+const hasPendingImages = computed(() => pendingImages.value.length > 0);
+const canSend = computed(() => connected.value && (!!input.value.trim() || hasPendingImages.value));
 const isActive = computed(() => running.value || busy.value);
 const showScrollBtn = computed(() => !atBottom.value && messages.value.length > 0);
 const connLabel = computed(() => {
@@ -331,6 +384,138 @@ function applySuggestion(text: string) {
   });
 }
 
+function providerHost(url: string): string {
+  try {
+    const u = new URL(url);
+    const path = u.pathname && u.pathname !== "/" ? u.pathname.replace(/\/+$/, "") : "";
+    return `${u.host}${path}`;
+  } catch {
+    return String(url || "").replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  }
+}
+
+function formatTokenShort(n: number): string {
+  if (!Number.isFinite(n)) return "—";
+  if (n >= 1000000) return `${(n / 1000000).toFixed(n % 1000000 ? 1 : 0)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(n % 1000 ? 1 : 0)}K`;
+  return String(n);
+}
+
+function clearPendingImages() {
+  pendingImages.value = [];
+}
+
+function addImageFiles(files: File[]) {
+  for (const file of files) {
+    if (!file) continue;
+    if (pendingImages.value.length >= MAX_PENDING_IMAGES) {
+      toast(`一次最多附加 ${MAX_PENDING_IMAGES} 张图片`, "error");
+      break;
+    }
+    const mime = normalizeImageMime(file.type);
+    if (!ALLOWED_IMAGE_MIMES.has(mime)) {
+      toast(`不支持的图片类型：${file.type || "未知"}（支持 PNG / JPEG / WebP / GIF）`, "error");
+      continue;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      toast(`图片「${file.name || "图片"}」超过 5MB，请压缩后再粘贴`, "error");
+      continue;
+    }
+    const seq = ++imageSeq;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const comma = result.indexOf(",");
+      const data = comma >= 0 ? result.slice(comma + 1) : "";
+      if (!data) {
+        toast("读取图片失败", "error");
+        return;
+      }
+      const baseName = file.name && file.name !== "image.png" ? file.name : `粘贴图片-${seq}.${imageExt(mime)}`;
+      pendingImages.value.push({
+        id: seq,
+        name: baseName,
+        mimeType: mime,
+        data,
+        previewUrl: result,
+        size: file.size,
+      });
+      nextTick(() => {
+        inputEl.value?.focus();
+      });
+    };
+    reader.onerror = () => toast("读取图片失败", "error");
+    reader.readAsDataURL(file);
+  }
+}
+
+function onPasteImages(e: ClipboardEvent) {
+  const dt = e.clipboardData;
+  if (!dt) return;
+  const files: File[] = [];
+  for (const item of Array.from(dt.items || [])) {
+    if (item.kind === "file" && normalizeImageMime(item.type).startsWith("image/")) {
+      const f = item.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (!files.length) {
+    for (const f of Array.from(dt.files || [])) {
+      if (normalizeImageMime(f.type).startsWith("image/")) files.push(f);
+    }
+  }
+  if (!files.length) return;
+  e.preventDefault();
+  addImageFiles(files);
+}
+
+function onPickImages(e: Event) {
+  const el = e.target as HTMLInputElement;
+  if (el.files && el.files.length) addImageFiles(Array.from(el.files));
+  el.value = "";
+}
+
+function triggerImagePicker() {
+  imageInputEl.value?.click();
+}
+
+function removePendingImage(id: number) {
+  pendingImages.value = pendingImages.value.filter((x) => x.id !== id);
+}
+
+function imageDataUrl(b: any): string {
+  const data = String(b?.data || b?.content || "");
+  if (!data) return "";
+  if (data.startsWith("data:")) return data;
+  const mime = normalizeImageMime(String(b?.mimeType || b?.mediaType || "image/png")) || "image/png";
+  return `data:${mime};base64,${data}`;
+}
+
+function messageImages(m: AgentMessage): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (b: any) => {
+    if (!b || b.type !== "image") return;
+    const src = imageDataUrl(b);
+    if (src && !seen.has(src)) {
+      seen.add(src);
+      out.push(src);
+    }
+  };
+  if (Array.isArray(m.content)) {
+    for (const b of m.content) push(b);
+  }
+  const atts = (m as any).attachments;
+  if (Array.isArray(atts)) {
+    for (const a of atts) push(a);
+  }
+  return out;
+}
+
+function userMessageHasText(m: AgentMessage): boolean {
+  return Array.isArray(m.content) && m.content.some((b) => b?.type === "text" && !!b.text);
+}
+
 // ---------- data loading ----------
 async function loadConfig() {
   try {
@@ -380,6 +565,7 @@ function resetViewState() {
   runningSince.value = 0;
   streamingKey = null;
   steer.value = false;
+  clearPendingImages();
   clearToolCards();
 }
 
@@ -804,12 +990,20 @@ function finalizeStreaming() {
 // ---------- user actions ----------
 function sendPrompt() {
   const text = input.value;
-  if (!text.trim()) return;
+  const images = pendingImages.value;
+  if (!text.trim() && images.length === 0) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     toast("连接已断开，正在重连，请稍后再试", "error");
     return;
   }
   const payload: any = { type: "prompt", message: text };
+  if (images.length > 0) {
+    payload.images = images.map((img) => ({
+      type: "image",
+      data: img.data,
+      mimeType: img.mimeType,
+    }));
+  }
   if (isActive.value && steer.value) payload.behavior = "steer";
   try {
     ws.send(JSON.stringify(payload));
@@ -818,6 +1012,7 @@ function sendPrompt() {
     return;
   }
   input.value = "";
+  clearPendingImages();
   atBottom.value = true;
   nextTick(() => {
     if (inputEl.value) {
@@ -918,6 +1113,7 @@ function approvalStatusText(a: ApprovalItem): string {
 
 function openSettings() {
   sidebarOpen.value = false;
+  modelMenuOpen.value = false;
   settingsOpen.value = true;
   loadConfig();
 }
@@ -927,19 +1123,27 @@ async function onSettingsSaved(p: ConfigPayload) {
   permissionMode.value = p.permission_mode;
 }
 
-async function switchModel(id: string) {
-  if (!id || id === activeModelId.value) {
+async function switchModel(providerId: string, modelId: string) {
+  if (!providerId || !modelId) {
     modelMenuOpen.value = false;
     return;
   }
-  modelSwitching.value = id;
+  if (providerId === activeProviderId.value && modelId === activeModelId.value) {
+    modelMenuOpen.value = false;
+    return;
+  }
+  const key = `${providerId}:${modelId}`;
+  modelSwitching.value = key;
   try {
-    const p = await api<ConfigPayload>(`/api/models/${encodeURIComponent(id)}/activate`, { method: "POST" });
+    const p = await api<ConfigPayload>(
+      `/api/providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelId)}/activate`,
+      { method: "POST" }
+    );
     configPayload.value = p;
     permissionMode.value = p.permission_mode;
     modelMenuOpen.value = false;
-    const m = p.active_model || (p.models || []).find((x) => x.id === id);
-    const label = m?.name || m?.model || id;
+    const m = p.active_model || p.models?.find((x) => x.id === modelId);
+    const label = m?.name || m?.model || modelId;
     if (running.value || busy.value) {
       toast(`已切换到 ${label}，当前回合结束后对下一条消息生效`, "ok");
     } else {
@@ -1093,7 +1297,7 @@ onBeforeUnmount(() => {
             <button
               class="chip model-chip"
               type="button"
-              :title="activeModel?.base_url || configPayload?.config.base_url || '模型设置'"
+              :title="(currentProviderName ? currentProviderName + ' · ' : '') + (activeProvider?.base_url || activeModel?.base_url || configPayload?.config.base_url || '模型设置')"
               :aria-expanded="modelMenuOpen"
               @click="modelMenuOpen = !modelMenuOpen"
             >
@@ -1106,34 +1310,46 @@ onBeforeUnmount(() => {
               <div class="model-menu" role="menu" aria-label="切换当前模型">
                 <div class="model-menu-head">
                   <span>切换当前模型</span>
-                  <span class="count-pill">{{ models.length }}</span>
+                  <span class="count-pill">{{ providersTotalModels }}</span>
                 </div>
-                <div class="model-menu-list">
-                  <button
-                    v-for="m in models"
-                    :key="m.id"
-                    type="button"
-                    class="model-menu-item"
-                    :class="{ active: m.id === activeModelId }"
-                    role="menuitem"
-                    :disabled="modelSwitching !== ''"
-                    @click="switchModel(m.id)"
-                  >
-                    <span class="mm-check">
-                      <Icon :name="m.id === activeModelId ? 'check' : 'circle-dot'" :size="14" />
-                    </span>
-                    <span class="mm-text">
-                      <strong>{{ m.name || m.model }}</strong>
-                      <small>
-                        {{ m.model }} · {{ m.provider_preset || "custom" }}
-                        <template v-if="!m.has_api_key"> · 未配置 Key</template>
-                      </small>
-                    </span>
-                    <Icon v-if="modelSwitching === m.id" name="loader" :size="14" :spin="true" />
-                  </button>
+                <div class="model-menu-scroll">
+                  <div v-if="!providers.length" class="model-menu-empty">
+                    尚未配置服务商与模型，请前往设置添加。
+                  </div>
+                  <div v-for="p in providers" :key="p.id" class="menu-provider-group">
+                    <div class="menu-provider-head">
+                      <span class="menu-provider-name">
+                        <Icon :name="p.id === activeProviderId ? 'check' : 'globe'" :size="12" />
+                        <span>{{ p.name }}</span>
+                      </span>
+                      <span class="menu-provider-url" :title="p.base_url">{{ providerHost(p.base_url) }}</span>
+                    </div>
+                    <button
+                      v-for="m in p.models"
+                      :key="m.id"
+                      type="button"
+                      class="model-menu-item"
+                      :class="{ active: p.id === activeProviderId && m.id === activeModelId }"
+                      role="menuitem"
+                      :disabled="modelSwitching !== ''"
+                      @click="switchModel(p.id, m.id)"
+                    >
+                      <span class="mm-check">
+                        <Icon :name="p.id === activeProviderId && m.id === activeModelId ? 'check' : 'circle-dot'" :size="14" />
+                      </span>
+                      <span class="mm-text">
+                        <strong>{{ m.name || m.model }}</strong>
+                        <small>
+                          {{ m.model }} · 上下文 {{ formatTokenShort(m.context_window) }} / 输出 {{ formatTokenShort(m.max_tokens) }}
+                        </small>
+                      </span>
+                      <span v-if="!p.has_api_key" class="mini-tag warn">无 Key</span>
+                      <Icon v-if="modelSwitching === p.id + ':' + m.id" name="loader" :size="14" :spin="true" />
+                    </button>
+                  </div>
                 </div>
                 <button class="model-menu-manage" type="button" @click="openSettingsFromMenu">
-                  <Icon name="settings" :size="14" /> 管理模型配置（新增 / 删除 / 测试）
+                  <Icon name="settings" :size="14" /> 管理服务商与模型
                 </button>
               </div>
             </template>
@@ -1155,9 +1371,9 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <div v-if="configPayload && !configPayload.has_api_key" class="top-banner warn">
+      <div v-if="configPayload && (!configPayload.has_api_key || providers.length === 0)" class="top-banner warn">
         <Icon name="alert-triangle" :size="15" />
-        <span>尚未配置模型 API Key，无法发起对话。</span>
+        <span>{{ providers.length === 0 ? "尚未配置服务商与模型，无法发起对话。" : "当前模型所属服务商尚未配置 API Key，无法发起对话。" }}</span>
         <button class="banner-link" type="button" @click="openSettings">前往设置</button>
       </div>
 
@@ -1267,10 +1483,23 @@ onBeforeUnmount(() => {
                   <span class="msg-name">你</span>
                   <span class="msg-time">{{ formatClock(m.timestamp) }}</span>
                 </div>
-                <div class="bubble user-bubble">
+                <div class="bubble user-bubble" :class="{ 'image-only': !userMessageHasText(m) && messageImages(m).length > 0 }">
                   <template v-for="(b, bi) in (Array.isArray(m.content) ? m.content : [])" :key="bi">
                     <div v-if="b.type === 'text' && b.text" class="plain-text">{{ b.text }}</div>
                   </template>
+                  <div v-if="messageImages(m).length" class="msg-images" :class="{ single: messageImages(m).length === 1 }">
+                    <a
+                      v-for="(src, ii) in messageImages(m)"
+                      :key="ii"
+                      class="msg-image-link"
+                      :href="src"
+                      target="_blank"
+                      rel="noopener"
+                      title="查看图片"
+                    >
+                      <img class="msg-image" :src="src" alt="任务图片附件" loading="lazy" />
+                    </a>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1330,17 +1559,37 @@ onBeforeUnmount(() => {
       <!-- 输入区 -->
       <footer class="composer">
         <div class="composer-wrap">
-          <div class="composer-box" :class="{ active: isActive }">
+          <div class="composer-box" :class="{ active: isActive }" @paste="onPasteImages">
+            <div v-if="pendingImages.length" class="composer-attachments" aria-label="待发送图片附件">
+              <div v-for="img in pendingImages" :key="img.id" class="attachment-card">
+                <img class="attachment-thumb" :src="img.previewUrl" :alt="img.name" />
+                <button class="attachment-remove" type="button" title="移除图片" @click="removePendingImage(img.id)">
+                  <Icon name="x" :size="12" :stroke-width="2.4" />
+                </button>
+                <span class="attachment-name" :title="img.name">{{ img.name }}</span>
+              </div>
+            </div>
             <textarea
               ref="inputEl"
               v-model="input"
               rows="1"
-              :placeholder="isActive ? '正在运行：默认排队（followUp），勾选插话可立即插入当前回合…' : '给 LingCode 发送任务，Enter 发送，Shift + Enter 换行'"
+              :placeholder="isActive ? '正在运行：默认排队（followUp），勾选插话可立即插入当前回合… 可粘贴图片' : '给 LingCode 发送任务，可直接粘贴图片，Enter 发送，Shift + Enter 换行'"
               @input="autoGrow"
               @keydown="onInputKeydown"
             ></textarea>
             <div class="composer-bar">
               <div class="composer-left">
+                <button class="composer-attach-btn" type="button" title="添加图片（也可直接 Ctrl+V 粘贴）" @click="triggerImagePicker">
+                  <Icon name="image" :size="16" />
+                </button>
+                <input
+                  ref="imageInputEl"
+                  class="sr-only"
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  multiple
+                  @change="onPickImages"
+                />
                 <label v-if="isActive" class="steer-chip" :class="{ on: steer }" title="在当前工具回合结束后、下一次模型调用前插入消息">
                   <input v-model="steer" type="checkbox" class="sr-only" />
                   <Icon name="zap" :size="14" />
@@ -1348,6 +1597,7 @@ onBeforeUnmount(() => {
                 </label>
                 <span v-else class="composer-hint">
                   <kbd>Enter</kbd> 发送 <span class="dot-sep">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
+                  <span class="dot-sep">·</span> 支持粘贴图片
                 </span>
                 <span v-if="isActive && steer" class="composer-hint subtle">插话会在下一次模型调用前插入</span>
                 <span v-else-if="isActive" class="composer-hint subtle">不勾选则排队 followUp</span>
@@ -1355,7 +1605,7 @@ onBeforeUnmount(() => {
               <button
                 class="send-btn"
                 type="button"
-                :disabled="!connected || !input.trim()"
+                :disabled="!canSend"
                 :title="!connected ? '连接已断开' : '发送'"
                 @click="sendPrompt"
               >
@@ -1365,7 +1615,10 @@ onBeforeUnmount(() => {
           </div>
           <div class="composer-foot">
             <span><Icon name="lock" :size="11" /> 仅管理员可用 · 经飞牛统一网关接入</span>
-            <span class="composer-foot-right"><Icon name="cpu" :size="11" /> {{ currentModel }}</span>
+            <span class="composer-foot-right" :title="activeProvider?.base_url || ''">
+              <Icon name="cpu" :size="11" />
+              <template v-if="currentProviderName">{{ currentProviderName }} · </template>{{ currentModel }}
+            </span>
           </div>
         </div>
       </footer>

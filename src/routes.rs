@@ -1,5 +1,5 @@
 use crate::audit::{app_log, now_ms};
-use crate::config::{self, ModelProfile, RulesFile};
+use crate::config::{self, ProviderConfig, ProviderModel, RulesFile};
 use crate::session::{self, Session};
 use crate::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -29,6 +29,25 @@ fn api_and_static_routes() -> Router<Arc<AppState>> {
         .route("/api/me", get(api_me))
         .route("/api/config", get(api_get_config).put(api_put_config))
         .route("/api/config/test", post(api_config_test))
+        .route("/api/providers", get(api_list_providers).post(api_create_provider))
+        .route(
+            "/api/providers/{id}",
+            get(api_get_provider)
+                .put(api_update_provider)
+                .patch(api_update_provider)
+                .delete(api_delete_provider),
+        )
+        .route("/api/providers/{id}/models", post(api_create_provider_model))
+        .route(
+            "/api/providers/{id}/models/{mid}",
+            put(api_update_provider_model)
+                .patch(api_update_provider_model)
+                .delete(api_delete_provider_model),
+        )
+        .route(
+            "/api/providers/{id}/models/{mid}/activate",
+            post(api_activate_provider_model).put(api_activate_provider_model),
+        )
         .route("/api/models", get(api_list_models).post(api_create_model))
         .route(
             "/api/models/{id}",
@@ -157,34 +176,82 @@ async fn api_me(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Respons
     .into_response()
 }
 
-fn model_view(app: &AppState, m: &ModelProfile) -> Value {
-    let mut v = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
+fn model_view(
+    _app: &AppState,
+    p: &ProviderConfig,
+    m: &ProviderModel,
+    cfg: &config::Config,
+    provider_has_key: bool,
+) -> Value {
+    json!({
+        "id": m.id,
+        "name": m.display_name(),
+        "model": m.model,
+        "context_window": m.context_window,
+        "max_tokens": m.max_tokens,
+        "provider_id": p.id,
+        "provider_name": p.display_name(),
+        // Legacy flattened field kept for old clients.
+        "provider_preset": p.display_name(),
+        "base_url": p.base_url,
+        "has_api_key": provider_has_key,
+        "is_active": p.id == cfg.active_provider_id && m.id == cfg.active_model_id,
+    })
+}
+
+fn provider_view(app: &AppState, p: &ProviderConfig, cfg: &config::Config) -> Value {
+    let has_key = config::load_provider_key(&app.var, &p.id).is_some();
+    let models: Vec<Value> = p
+        .models
+        .iter()
+        .map(|m| model_view(app, p, m, cfg, has_key))
+        .collect();
+    let mut v = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
     if let Some(obj) = v.as_object_mut() {
-        obj.insert(
-            "has_api_key".into(),
-            json!(config::load_model_key(&app.var, &m.id).is_some()),
-        );
+        obj.insert("name".into(), json!(p.display_name()));
+        obj.insert("has_api_key".into(), json!(has_key));
+        obj.insert("is_active".into(), json!(p.id == cfg.active_provider_id));
+        obj.insert("model_count".into(), json!(p.models.len()));
+        obj.insert("models".into(), Value::Array(models));
     }
     v
 }
 
 fn config_payload(app: &AppState) -> Value {
     let cfg = app.config_snapshot();
-    let models: Vec<Value> = cfg.models.iter().map(|m| model_view(app, m)).collect();
-    let active_view = models
+    let mut providers_json: Vec<Value> = Vec::new();
+    let mut models_json: Vec<Value> = Vec::new();
+    for p in &cfg.providers {
+        let pv = provider_view(app, p, &cfg);
+        if let Some(arr) = pv.get("models").and_then(|m| m.as_array()) {
+            for mv in arr {
+                models_json.push(mv.clone());
+            }
+        }
+        providers_json.push(pv);
+    }
+    let active_model = models_json
         .iter()
         .find(|m| {
-            m.get("id").and_then(|v| v.as_str()) == Some(cfg.active_model_id.as_str())
+            m.get("is_active").and_then(|v| v.as_bool()) == Some(true)
+                && m.get("id").and_then(|v| v.as_str()) == Some(cfg.active_model_id.as_str())
         })
         .cloned()
         .unwrap_or(Value::Null);
-    let active_has_key = active_view
+    let active_provider = providers_json
+        .iter()
+        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(cfg.active_provider_id.as_str()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let active_has_key = active_model
         .get("has_api_key")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let mut cfg_json = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
     if let Some(obj) = cfg_json.as_object_mut() {
-        obj.insert("models".into(), Value::Array(models.clone()));
+        obj.insert("providers".into(), Value::Array(providers_json.clone()));
+        obj.insert("models".into(), Value::Array(models_json.clone()));
+        obj.insert("active_provider_id".into(), json!(cfg.active_provider_id));
         obj.insert("active_model_id".into(), json!(cfg.active_model_id));
     }
     let cg = app
@@ -198,9 +265,12 @@ fn config_payload(app: &AppState) -> Value {
         });
     json!({
         "config": cfg_json,
-        "models": models,
+        "providers": providers_json,
+        "models": models_json,
+        "active_provider_id": cfg.active_provider_id,
         "active_model_id": cfg.active_model_id,
-        "active_model": active_view,
+        "active_provider": active_provider,
+        "active_model": active_model,
         "has_api_key": active_has_key,
         "permission_mode": app.mode(),
         "cgroup": cg,
@@ -216,9 +286,35 @@ async fn api_get_config(State(app): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(Deserialize, Default, Clone)]
+struct ProviderModelInput {
+    id: Option<String>,
+    name: Option<String>,
+    model: Option<String>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    activate: Option<bool>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct ProviderInput {
+    id: Option<String>,
+    name: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    models: Option<Vec<ProviderModelInput>>,
+    #[serde(default)]
+    activate: Option<bool>,
+}
+
+#[derive(Deserialize, Default, Clone)]
 struct ModelInput {
     id: Option<String>,
     name: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
     provider_preset: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
@@ -229,26 +325,53 @@ struct ModelInput {
     clear_api_key: bool,
     #[serde(default)]
     activate: Option<bool>,
+    provider_id: Option<String>,
 }
 
-fn next_model_id(models: &[ModelProfile], taken: &HashSet<String>) -> String {
+fn used_model_ids(cfg: &config::Config) -> HashSet<String> {
+    cfg.providers
+        .iter()
+        .flat_map(|p| p.models.iter().map(|m| m.id.clone()))
+        .collect()
+}
+
+fn used_actual_models(cfg: &config::Config) -> HashSet<String> {
+    cfg.providers
+        .iter()
+        .flat_map(|p| p.models.iter().map(|m| m.model.trim().to_string()))
+        .collect()
+}
+
+fn used_provider_ids(cfg: &config::Config) -> HashSet<String> {
+    cfg.providers.iter().map(|p| p.id.clone()).collect()
+}
+
+fn gen_unique_id(prefix: &str, used: &HashSet<String>) -> String {
     loop {
-        let id = format!("m-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        if !models.iter().any(|m| m.id == id) && !taken.contains(&id) {
+        let id = format!(
+            "{}-{}",
+            prefix,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        if !used.contains(&id) {
             return id;
         }
     }
 }
 
-fn apply_model_input(m: &mut ModelProfile, inp: &ModelInput) {
+fn new_provider_model(id: String) -> ProviderModel {
+    ProviderModel {
+        id,
+        name: String::new(),
+        model: String::new(),
+        context_window: 128000,
+        max_tokens: 8192,
+    }
+}
+
+fn apply_provider_model_input(m: &mut ProviderModel, inp: &ProviderModelInput) {
     if let Some(v) = &inp.name {
         m.name = v.trim().to_string();
-    }
-    if let Some(v) = &inp.provider_preset {
-        m.provider_preset = v.trim().to_string();
-    }
-    if let Some(v) = &inp.base_url {
-        m.base_url = v.trim().to_string();
     }
     if let Some(v) = &inp.model {
         m.model = v.trim().to_string();
@@ -259,9 +382,6 @@ fn apply_model_input(m: &mut ModelProfile, inp: &ModelInput) {
     if let Some(v) = inp.max_tokens {
         m.max_tokens = v;
     }
-    if m.provider_preset.trim().is_empty() {
-        m.provider_preset = "custom".into();
-    }
     if m.name.trim().is_empty() {
         m.name = if m.model.trim().is_empty() {
             m.id.clone()
@@ -271,20 +391,66 @@ fn apply_model_input(m: &mut ModelProfile, inp: &ModelInput) {
     }
 }
 
-fn new_profile(id: String) -> ModelProfile {
-    ModelProfile {
-        id,
-        name: String::new(),
-        provider_preset: "custom".into(),
-        base_url: String::new(),
-        model: String::new(),
-        context_window: 128000,
-        max_tokens: 8192,
+fn model_input_to_provider_model_input(inp: &ModelInput) -> ProviderModelInput {
+    ProviderModelInput {
+        id: inp.id.clone(),
+        name: inp.name.clone(),
+        model: inp.model.clone(),
+        context_window: inp.context_window,
+        max_tokens: inp.max_tokens,
+        activate: inp.activate,
     }
 }
 
+fn build_new_model(
+    used_ids: &mut HashSet<String>,
+    used_actual: &mut HashSet<String>,
+    inp: &ProviderModelInput,
+) -> Result<ProviderModel, String> {
+    let mut id = inp.id.clone().unwrap_or_default().trim().to_string();
+    if id.is_empty() {
+        id = gen_unique_id("m", used_ids);
+    }
+    if !config::validate_model_id(&id) {
+        return Err("模型配置 ID 只能包含字母、数字、-、_，长度 1~64".into());
+    }
+    if used_ids.contains(&id) {
+        return Err(format!("模型配置 ID 已存在：{id}"));
+    }
+    let mut m = new_provider_model(id.clone());
+    apply_provider_model_input(&mut m, inp);
+    config::validate_provider_model(&m)?;
+    if !used_actual.insert(m.model.clone()) {
+        return Err(format!(
+            "模型「{}」已存在；同一模型只能对应一个链接和一个 API",
+            m.model
+        ));
+    }
+    used_ids.insert(id);
+    Ok(m)
+}
+
+fn apply_provider_input_fields(p: &mut ProviderConfig, inp: &ProviderInput) {
+    if let Some(v) = &inp.name {
+        p.name = v.trim().to_string();
+    }
+    if let Some(v) = &inp.base_url {
+        p.base_url = config::normalize_base_url(v);
+    }
+    if p.name.trim().is_empty() {
+        p.name = config::provider_name_from_url(&p.base_url);
+    }
+}
+
+fn validate_key_len(key: &str) -> Result<(), String> {
+    if key.len() > 4096 {
+        return Err("API Key 过长".into());
+    }
+    Ok(())
+}
+
 /// Persist config after validation, update in-memory snapshot and optionally bump epoch
-/// (epoch bump makes idle Ling sessions respawn with the new active model config).
+/// (epoch bump makes idle Ling sessions respawn with the new active provider/model config).
 fn persist_config(app: &AppState, cfg: &config::Config, bump_epoch: bool) -> Result<(), String> {
     config::validate_config(cfg)?;
     config::save_config(&app.var, cfg)?;
@@ -293,6 +459,833 @@ fn persist_config(app: &AppState, cfg: &config::Config, bump_epoch: bool) -> Res
         app.config_epoch.fetch_add(1, Ordering::SeqCst);
     }
     Ok(())
+}
+
+fn persist_err_response(app: &AppState, cfg: &config::Config, e: String) -> Response {
+    let status = if config::validate_config(cfg).is_err() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let _ = app;
+    json_err(status, e)
+}
+
+fn selection_payload(app: &Arc<AppState>, mut payload: Value, extra: Vec<(&str, Value)>) -> Value {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        for (k, v) in extra {
+            obj.insert(k.to_string(), v);
+        }
+    }
+    let _ = app;
+    payload
+}
+
+// ---------------------------------------------------------------------------
+// Provider & model management REST
+// ---------------------------------------------------------------------------
+
+async fn api_list_providers(State(app): State<Arc<AppState>>) -> Response {
+    let payload = selection_payload(&app, config_payload(&app), vec![]);
+    Json(payload).into_response()
+}
+
+async fn api_get_provider(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let cfg = app.config_snapshot();
+    let Some(p) = cfg.find_provider(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("服务商配置不存在：{id}"));
+    };
+    let provider = provider_view(&app, p, &cfg);
+    let payload = selection_payload(&app, config_payload(&app), vec![("provider", provider)]);
+    Json(payload).into_response()
+}
+
+async fn api_create_provider(
+    State(app): State<Arc<AppState>>,
+    Json(inp): Json<ProviderInput>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    if cfg.providers.len() >= config::MAX_PROVIDERS {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("服务商数量不能超过 {} 个", config::MAX_PROVIDERS),
+        );
+    }
+    let base = config::normalize_base_url(inp.base_url.as_deref().unwrap_or(""));
+    if let Err(e) = config::validate_base_url(&base) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    if let Some(existing) = cfg
+        .providers
+        .iter()
+        .find(|p| p.base_url.eq_ignore_ascii_case(&base))
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "该 API 地址已由服务商「{}」配置；同一链接只能对应一个服务商，请直接在该服务商下添加模型",
+                existing.display_name()
+            ),
+        );
+    }
+    let mut pid = inp.id.clone().unwrap_or_default().trim().to_string();
+    let used_pids = used_provider_ids(&cfg);
+    if pid.is_empty() {
+        pid = gen_unique_id("p", &used_pids);
+    }
+    if !config::validate_provider_id(&pid) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "服务商配置 ID 只能包含字母、数字、-、_，长度 1~64",
+        );
+    }
+    if used_pids.contains(&pid) {
+        return json_err(StatusCode::BAD_REQUEST, format!("服务商配置 ID 已存在：{pid}"));
+    }
+    let models_in = inp.models.clone().unwrap_or_default();
+    if models_in.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "服务商至少需要添加一个模型");
+    }
+    let mut used_ids = used_model_ids(&cfg);
+    let mut used_actual = used_actual_models(&cfg);
+    let mut models: Vec<ProviderModel> = Vec::new();
+    for mi in &models_in {
+        match build_new_model(&mut used_ids, &mut used_actual, mi) {
+            Ok(m) => models.push(m),
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+        }
+    }
+    if used_ids.len() > config::MAX_MODELS {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("模型数量不能超过 {} 个", config::MAX_MODELS),
+        );
+    }
+    let mut provider = ProviderConfig {
+        id: pid.clone(),
+        name: String::new(),
+        base_url: base.clone(),
+        models: models.clone(),
+    };
+    apply_provider_input_fields(&mut provider, &inp);
+    if let Err(e) = config::validate_provider_config(&provider) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    let first_model_id = provider.models[0].id.clone();
+    cfg.providers.push(provider.clone());
+    let must_activate = cfg.active_provider_id.is_empty();
+    let activate = inp.activate.unwrap_or(must_activate) || must_activate;
+    if activate {
+        cfg.active_provider_id = pid.clone();
+        cfg.active_model_id = first_model_id;
+    }
+    config::sync_active_mirror(&mut cfg);
+    if let Some(k) = inp
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = validate_key_len(k) {
+            return json_err(StatusCode::BAD_REQUEST, e);
+        }
+        if let Err(e) = config::save_provider_key(&app.var, &pid, k) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    if let Err(e) = persist_config(&app, &cfg, activate) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    app_log(&format!(
+        "已添加服务商配置（id={} base_url={} models={} active={}）",
+        pid,
+        base,
+        provider.models.len(),
+        activate
+    ));
+    let pv = provider_view(&app, &provider, &cfg);
+    let payload = selection_payload(
+        &app,
+        config_payload(&app),
+        vec![("provider", pv), ("model", json!(provider.models[0]))],
+    );
+    Json(payload).into_response()
+}
+
+async fn api_update_provider(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(inp): Json<ProviderInput>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(idx) = cfg.providers.iter().position(|p| p.id == id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("服务商配置不存在：{id}"));
+    };
+    let was_active = cfg.active_provider_id == id;
+    let old_key = config::load_provider_key(&app.var, &id).unwrap_or_default();
+    let old_base = cfg.providers[idx].base_url.clone();
+    let mut p = cfg.providers[idx].clone();
+    p.id = id.clone();
+    apply_provider_input_fields(&mut p, &inp);
+    if let Err(e) = config::validate_base_url(&p.base_url) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    if let Some(other) = cfg.providers.iter().find(|x| {
+        x.id != id && x.base_url.eq_ignore_ascii_case(&p.base_url)
+    }) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "该 API 地址已由服务商「{}」配置；同一链接只能对应一个服务商",
+                other.display_name()
+            ),
+        );
+    }
+    if let Err(e) = config::validate_provider_config(&p) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    if inp.clear_api_key {
+        config::delete_provider_key(&app.var, &id);
+    }
+    if let Some(k) = inp
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = validate_key_len(k) {
+            return json_err(StatusCode::BAD_REQUEST, e);
+        }
+        if let Err(e) = config::save_provider_key(&app.var, &id, k) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let new_key = config::load_provider_key(&app.var, &id).unwrap_or_default();
+    let effective_changed = old_base != p.base_url || old_key != new_key;
+    cfg.providers[idx] = p;
+    config::sync_active_mirror(&mut cfg);
+    let bump = was_active && effective_changed;
+    if let Err(e) = persist_config(&app, &cfg, bump) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    app_log(&format!(
+        "已更新服务商配置（id={} base_url={} key_changed={}）",
+        id, cfg.providers[idx].base_url, key_changed_msg(&old_key, &new_key)
+    ));
+    let pv = provider_view(&app, &cfg.providers[idx], &cfg);
+    let payload = selection_payload(&app, config_payload(&app), vec![("provider", pv)]);
+    Json(payload).into_response()
+}
+
+fn key_changed_msg(old_key: &str, new_key: &str) -> bool {
+    old_key != new_key
+}
+
+async fn api_delete_provider(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(idx) = cfg.providers.iter().position(|p| p.id == id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("服务商配置不存在：{id}"));
+    };
+    let was_active = cfg.active_provider_id == id;
+    cfg.providers.remove(idx);
+    if was_active {
+        if let Some(p) = cfg.providers.first() {
+            cfg.active_provider_id = p.id.clone();
+            cfg.active_model_id = p.models.first().map(|m| m.id.clone()).unwrap_or_default();
+        } else {
+            cfg.active_provider_id.clear();
+            cfg.active_model_id.clear();
+        }
+    }
+    config::sync_active_mirror(&mut cfg);
+    if let Err(e) = persist_config(&app, &cfg, was_active) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    config::delete_provider_key(&app.var, &id);
+    app_log(&format!(
+        "已删除服务商配置（id={} active_switched={}）",
+        id, was_active
+    ));
+    let payload = selection_payload(
+        &app,
+        config_payload(&app),
+        vec![("deleted_id", json!(id))],
+    );
+    Json(payload).into_response()
+}
+
+async fn api_create_provider_model(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(inp): Json<ProviderModelInput>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(idx) = cfg.providers.iter().position(|p| p.id == id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("服务商配置不存在：{id}"));
+    };
+    if used_model_ids(&cfg).len() >= config::MAX_MODELS {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("模型数量不能超过 {} 个", config::MAX_MODELS),
+        );
+    }
+    let mut used_ids = used_model_ids(&cfg);
+    let mut used_actual = used_actual_models(&cfg);
+    let m = match build_new_model(&mut used_ids, &mut used_actual, &inp) {
+        Ok(m) => m,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    cfg.providers[idx].models.push(m.clone());
+    let must_activate = cfg.active_provider_id.is_empty();
+    let activate = inp.activate.unwrap_or(false) || must_activate;
+    if activate {
+        cfg.active_provider_id = id.clone();
+        cfg.active_model_id = m.id.clone();
+    }
+    config::sync_active_mirror(&mut cfg);
+    if let Err(e) = persist_config(&app, &cfg, activate) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    app_log(&format!(
+        "已添加模型配置（provider={} model_id={} model={} active={}）",
+        id, m.id, m.model, activate
+    ));
+    let p = &cfg.providers[idx];
+    let mv = model_view(
+        &app,
+        p,
+        &m,
+        &cfg,
+        config::load_provider_key(&app.var, &p.id).is_some(),
+    );
+    let payload = selection_payload(&app, config_payload(&app), vec![("model", mv)]);
+    Json(payload).into_response()
+}
+
+async fn api_update_provider_model(
+    State(app): State<Arc<AppState>>,
+    AxPath((id, mid)): AxPath<(String, String)>,
+    Json(inp): Json<ProviderModelInput>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(pidx) = cfg.providers.iter().position(|p| p.id == id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("服务商配置不存在：{id}"));
+    };
+    let Some(midx) = cfg.providers[pidx].models.iter().position(|m| m.id == mid) else {
+        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{mid}"));
+    };
+    let was_active = cfg.active_provider_id == id && cfg.active_model_id == mid;
+    let mut m = cfg.providers[pidx].models[midx].clone();
+    apply_provider_model_input(&mut m, &inp);
+    if let Err(e) = config::validate_provider_model(&m) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    let duplicate_actual = cfg
+        .providers
+        .iter()
+        .enumerate()
+        .any(|(pi, p)| {
+            p.models.iter().enumerate().any(|(mi, x)| {
+                !(pi == pidx && mi == midx) && x.model.trim() == m.model.trim()
+            })
+        });
+    if duplicate_actual {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "模型「{}」已存在于其他配置；同一模型只能对应一个链接和一个 API",
+                m.model.trim()
+            ),
+        );
+    }
+    let profile_changed = m != cfg.providers[pidx].models[midx];
+    cfg.providers[pidx].models[midx] = m.clone();
+    config::sync_active_mirror(&mut cfg);
+    if let Err(e) = persist_config(&app, &cfg, was_active && profile_changed) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    app_log(&format!(
+        "已更新模型配置（provider={} model_id={} model={} active={}）",
+        id, mid, m.model, was_active
+    ));
+    let p = &cfg.providers[pidx];
+    let mv = model_view(
+        &app,
+        p,
+        &m,
+        &cfg,
+        config::load_provider_key(&app.var, &p.id).is_some(),
+    );
+    let payload = selection_payload(&app, config_payload(&app), vec![("model", mv)]);
+    Json(payload).into_response()
+}
+
+async fn api_delete_provider_model(
+    State(app): State<Arc<AppState>>,
+    AxPath((id, mid)): AxPath<(String, String)>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(pidx) = cfg.providers.iter().position(|p| p.id == id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("服务商配置不存在：{id}"));
+    };
+    let Some(midx) = cfg.providers[pidx].models.iter().position(|m| m.id == mid) else {
+        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{mid}"));
+    };
+    if cfg.providers[pidx].models.len() <= 1 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "该服务商至少保留一个模型；如需移除请删除整个服务商",
+        );
+    }
+    let was_active = cfg.active_provider_id == id && cfg.active_model_id == mid;
+    cfg.providers[pidx].models.remove(midx);
+    if was_active {
+        cfg.active_model_id = cfg.providers[pidx]
+            .models
+            .first()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+    }
+    config::sync_active_mirror(&mut cfg);
+    if let Err(e) = persist_config(&app, &cfg, was_active) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    app_log(&format!(
+        "已删除模型配置（provider={} model_id={} active_switched={}）",
+        id, mid, was_active
+    ));
+    let payload = selection_payload(
+        &app,
+        config_payload(&app),
+        vec![("deleted_id", json!(mid))],
+    );
+    Json(payload).into_response()
+}
+
+async fn do_activate_model(
+    app: &Arc<AppState>,
+    expect_provider: Option<&str>,
+    model_id: &str,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(resolved) = cfg.find_model(model_id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{model_id}"));
+    };
+    if let Some(pid) = expect_provider {
+        if resolved.provider.id != pid {
+            return json_err(
+                StatusCode::NOT_FOUND,
+                format!("模型配置不存在或不属于该服务商：{model_id}"),
+            );
+        }
+    }
+    let changed =
+        cfg.active_provider_id != resolved.provider.id || cfg.active_model_id != resolved.model.id;
+    if changed {
+        cfg.active_provider_id = resolved.provider.id.clone();
+        cfg.active_model_id = resolved.model.id.clone();
+        config::sync_active_mirror(&mut cfg);
+        if let Err(e) = persist_config(app, &cfg, true) {
+            return persist_err_response(app, &cfg, e);
+        }
+        let key = app.current_key();
+        app.audit.write(
+            json!({
+                "event": "model_switched",
+                "active_provider_id": resolved.provider.id,
+                "active_model_id": resolved.model.id,
+                "provider": resolved.provider.display_name(),
+                "model": resolved.model.model,
+                "base_url": resolved.provider.base_url,
+            }),
+            key.as_deref(),
+        );
+        app_log(&format!(
+            "当前模型已切换（provider={} model_id={} model={}）",
+            resolved.provider.id, resolved.model.id, resolved.model.model
+        ));
+    }
+    let has_key = config::load_provider_key(&app.var, &resolved.provider.id).is_some();
+    let mv = model_view(
+        app,
+        &resolved.provider,
+        &resolved.model,
+        &cfg,
+        has_key,
+    );
+    let payload = selection_payload(app, config_payload(app), vec![("active_model", mv)]);
+    Json(payload).into_response()
+}
+
+async fn api_activate_provider_model(
+    State(app): State<Arc<AppState>>,
+    AxPath((id, mid)): AxPath<(String, String)>,
+) -> Response {
+    do_activate_model(&app, Some(&id), &mid).await
+}
+
+async fn api_activate_model(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    do_activate_model(&app, None, &id).await
+}
+
+async fn api_list_models(State(app): State<Arc<AppState>>) -> Response {
+    let payload = selection_payload(&app, config_payload(&app), vec![]);
+    Json(payload).into_response()
+}
+
+// ----- legacy flattened model endpoints (kept for backward compatibility) -----
+
+fn find_model_position(cfg: &config::Config, model_id: &str) -> Option<(usize, usize)> {
+    for (pi, p) in cfg.providers.iter().enumerate() {
+        if let Some(mi) = p.models.iter().position(|m| m.id == model_id) {
+            return Some((pi, mi));
+        }
+    }
+    None
+}
+
+fn find_or_create_provider_by_url(cfg: &mut config::Config, base: &str) -> usize {
+    let norm = config::normalize_base_url(base);
+    if let Some(i) = cfg
+        .providers
+        .iter()
+        .position(|p| p.base_url.eq_ignore_ascii_case(&norm))
+    {
+        return i;
+    }
+    let used = used_provider_ids(cfg);
+    let pid = gen_unique_id("p", &used);
+    let mut p = ProviderConfig {
+        id: pid,
+        name: String::new(),
+        base_url: norm.clone(),
+        models: Vec::new(),
+    };
+    p.name = config::provider_name_from_url(&norm);
+    cfg.providers.push(p);
+    cfg.providers.len() - 1
+}
+
+async fn api_create_model(
+    State(app): State<Arc<AppState>>,
+    Json(inp): Json<ModelInput>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    if used_model_ids(&cfg).len() >= config::MAX_MODELS {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("模型数量不能超过 {} 个", config::MAX_MODELS),
+        );
+    }
+    let pidx = if let Some(pid) = inp
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match cfg.providers.iter().position(|p| p.id == pid) {
+            Some(i) => i,
+            None => {
+                return json_err(StatusCode::BAD_REQUEST, format!("服务商配置不存在：{pid}"))
+            }
+        }
+    } else if let Some(base_raw) = inp
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let base = config::normalize_base_url(base_raw);
+        if let Err(e) = config::validate_base_url(&base) {
+            return json_err(StatusCode::BAD_REQUEST, e);
+        }
+        find_or_create_provider_by_url(&mut cfg, &base)
+    } else if let Some(p) = cfg
+        .providers
+        .iter()
+        .find(|p| p.id == cfg.active_provider_id)
+        .or_else(|| cfg.providers.first())
+    {
+        cfg.providers.iter().position(|x| x.id == p.id).unwrap()
+    } else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "请先提供服务商 API 地址（base_url）或通过 /api/providers 创建服务商",
+        );
+    };
+
+    let mut used_ids = used_model_ids(&cfg);
+    let mut used_actual = used_actual_models(&cfg);
+    let pm_inp = model_input_to_provider_model_input(&inp);
+    let m = match build_new_model(&mut used_ids, &mut used_actual, &pm_inp) {
+        Ok(m) => m,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    cfg.providers[pidx].models.push(m.clone());
+    let pid = cfg.providers[pidx].id.clone();
+    let must_activate = cfg.active_provider_id.is_empty();
+    let activate = inp.activate.unwrap_or(must_activate) || must_activate;
+    if activate {
+        cfg.active_provider_id = pid.clone();
+        cfg.active_model_id = m.id.clone();
+    }
+    config::sync_active_mirror(&mut cfg);
+
+    let mut key_changed = false;
+    if inp.clear_api_key {
+        config::delete_provider_key(&app.var, &pid);
+        key_changed = true;
+    }
+    if let Some(k) = inp
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = validate_key_len(k) {
+            return json_err(StatusCode::BAD_REQUEST, e);
+        }
+        if let Err(e) = config::save_provider_key(&app.var, &pid, k) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        key_changed = true;
+    }
+    let bump = activate || (cfg.active_provider_id == pid && key_changed);
+    if let Err(e) = persist_config(&app, &cfg, bump) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    app_log(&format!(
+        "已添加模型配置（provider={} model_id={} model={} active={}）",
+        pid, m.id, m.model, activate
+    ));
+    let p = &cfg.providers[pidx];
+    let mv = model_view(
+        &app,
+        p,
+        &m,
+        &cfg,
+        config::load_provider_key(&app.var, &p.id).is_some(),
+    );
+    let payload = selection_payload(&app, config_payload(&app), vec![("model", mv)]);
+    Json(payload).into_response()
+}
+
+async fn api_update_model(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(inp): Json<ModelInput>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some((old_pi, old_mi)) = find_model_position(&cfg, &id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{id}"));
+    };
+    let old_provider_id = cfg.providers[old_pi].id.clone();
+    let old_base = cfg.providers[old_pi].base_url.clone();
+    let was_active = cfg.active_provider_id == old_provider_id && cfg.active_model_id == id;
+    let old_model = cfg.providers[old_pi].models[old_mi].clone();
+    let mut m = old_model.clone();
+    let pm_inp = model_input_to_provider_model_input(&inp);
+    apply_provider_model_input(&mut m, &pm_inp);
+    if let Err(e) = config::validate_provider_model(&m) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    let duplicate_actual = cfg.providers.iter().enumerate().any(|(pi, p)| {
+        p.models.iter().enumerate().any(|(mi, x)| {
+            !(pi == old_pi && mi == old_mi) && x.model.trim() == m.model.trim()
+        })
+    });
+    if duplicate_actual {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "模型「{}」已存在于其他配置；同一模型只能对应一个链接和一个 API",
+                m.model.trim()
+            ),
+        );
+    }
+    let requested_base = inp
+        .base_url
+        .as_deref()
+        .map(config::normalize_base_url)
+        .filter(|b| !b.is_empty());
+    let mut target_pi = old_pi;
+    let mut moved = false;
+    let mut removed_old_provider: Option<String> = None;
+    if let Some(base) = requested_base {
+        if let Err(e) = config::validate_base_url(&base) {
+            return json_err(StatusCode::BAD_REQUEST, e);
+        }
+        if !base.eq_ignore_ascii_case(&old_base) {
+            let existing = cfg
+                .providers
+                .iter()
+                .position(|p| p.id != old_provider_id && p.base_url.eq_ignore_ascii_case(&base));
+            target_pi = if let Some(i) = existing {
+                i
+            } else {
+                find_or_create_provider_by_url(&mut cfg, &base)
+            };
+            // Target index may shift if a provider was appended; re-find old provider index.
+            let old_pi_now = cfg
+                .providers
+                .iter()
+                .position(|p| p.id == old_provider_id)
+                .unwrap_or(old_pi);
+            let old_mi_now = cfg.providers[old_pi_now]
+                .models
+                .iter()
+                .position(|x| x.id == id)
+                .unwrap_or(old_mi);
+            cfg.providers[old_pi_now].models.remove(old_mi_now);
+            if cfg.providers[old_pi_now].models.is_empty() {
+                removed_old_provider = Some(old_provider_id.clone());
+                cfg.providers.remove(old_pi_now);
+                if let Some(i) = cfg.providers.iter().position(|p| p.base_url.eq_ignore_ascii_case(&base)) {
+                    target_pi = i;
+                }
+            } else if target_pi >= cfg.providers.len() {
+                target_pi = cfg.providers.len() - 1;
+            } else {
+                target_pi = cfg.providers
+                    .iter()
+                    .position(|p| p.base_url.eq_ignore_ascii_case(&base))
+                    .unwrap_or(target_pi);
+            }
+            moved = true;
+        }
+    }
+    if moved {
+        cfg.providers[target_pi].models.push(m.clone());
+    } else {
+        cfg.providers[old_pi].models[old_mi] = m.clone();
+    }
+    let new_provider_id = cfg.providers[target_pi].id.clone();
+    if was_active {
+        cfg.active_provider_id = new_provider_id.clone();
+        cfg.active_model_id = m.id.clone();
+    }
+    // Key changes apply to the target provider (shared API key).
+    let key_touched = inp.clear_api_key
+        || inp
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+    if inp.clear_api_key {
+        config::delete_provider_key(&app.var, &new_provider_id);
+    }
+    if let Some(k) = inp
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = validate_key_len(k) {
+            return json_err(StatusCode::BAD_REQUEST, e);
+        }
+        if let Err(e) = config::save_provider_key(&app.var, &new_provider_id, k) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    config::sync_active_mirror(&mut cfg);
+    let profile_changed = m != old_model;
+    let bump = (was_active && (profile_changed || moved))
+        || (key_touched && cfg.active_provider_id == new_provider_id);
+    if let Err(e) = persist_config(&app, &cfg, bump) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    if let Some(old_pid) = removed_old_provider {
+        config::delete_provider_key(&app.var, &old_pid);
+    }
+    app_log(&format!(
+        "已更新模型配置（provider={} model_id={} model={} active={}）",
+        new_provider_id, m.id, m.model, was_active
+    ));
+    let p = &cfg.providers[target_pi];
+    let mv = model_view(
+        &app,
+        p,
+        &m,
+        &cfg,
+        config::load_provider_key(&app.var, &p.id).is_some(),
+    );
+    let payload = selection_payload(&app, config_payload(&app), vec![("model", mv)]);
+    Json(payload).into_response()
+}
+
+async fn api_delete_model(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some((pidx, midx)) = find_model_position(&cfg, &id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{id}"));
+    };
+    let pid = cfg.providers[pidx].id.clone();
+    let was_active = cfg.active_provider_id == pid && cfg.active_model_id == id;
+    cfg.providers[pidx].models.remove(midx);
+    let mut removed_provider: Option<String> = None;
+    if cfg.providers[pidx].models.is_empty() {
+        removed_provider = Some(pid.clone());
+        cfg.providers.remove(pidx);
+    }
+    if was_active {
+        if !cfg.providers.is_empty() {
+            let next_pi = cfg
+                .providers
+                .iter()
+                .position(|p| p.id == pid)
+                .unwrap_or(0)
+                .min(cfg.providers.len() - 1);
+            cfg.active_provider_id = cfg.providers[next_pi].id.clone();
+            cfg.active_model_id = cfg.providers[next_pi]
+                .models
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_default();
+        } else {
+            cfg.active_provider_id.clear();
+            cfg.active_model_id.clear();
+        }
+    }
+    config::sync_active_mirror(&mut cfg);
+    if let Err(e) = persist_config(&app, &cfg, was_active) {
+        return persist_err_response(&app, &cfg, e);
+    }
+    if let Some(removed) = removed_provider {
+        config::delete_provider_key(&app.var, &removed);
+    }
+    app_log(&format!(
+        "已删除模型配置（provider={} model_id={} active_switched={}）",
+        pid, id, was_active
+    ));
+    let payload = selection_payload(
+        &app,
+        config_payload(&app),
+        vec![("deleted_id", json!(id))],
+    );
+    Json(payload).into_response()
 }
 
 #[derive(Deserialize)]
@@ -309,102 +1302,191 @@ struct ConfigUpdate {
     max_tokens: Option<u32>,
     idle_timeout_min: Option<u64>,
     api_key: Option<String>,
-    /// Full model registry replacement (each item may carry its own `api_key`).
+    /// Legacy full flattened model registry replacement (grouped into providers by base_url).
     models: Option<Vec<ModelInput>>,
-    /// Active model profile id after the update.
     active_model_id: Option<String>,
+    active_provider_id: Option<String>,
 }
 
 async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<ConfigUpdate>) -> Response {
     let _guard = app.config_write.lock().await;
     let mut cfg = app.config_snapshot();
-    let mut removed_ids: Vec<String> = Vec::new();
-    let mut pending_keys: Vec<(String, String)> = Vec::new();
+    let old_provider_ids = used_provider_ids(&cfg);
+    let mut pending_provider_keys: Vec<(String, String)> = Vec::new();
 
-    // 1) Optional full registry replacement (supports independent api_key per model).
+    // 1) Optional full flat registry replacement -> grouped into providers by base URL.
     if let Some(inputs) = upd.models {
         if inputs.is_empty() {
             return json_err(StatusCode::BAD_REQUEST, "至少需要保留一个模型");
         }
-        if inputs.len() > 64 {
-            return json_err(StatusCode::BAD_REQUEST, "模型数量不能超过 64 个");
+        if inputs.len() > config::MAX_MODELS {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("模型数量不能超过 {} 个", config::MAX_MODELS),
+            );
         }
-        let old_ids: HashSet<String> = cfg.models.iter().map(|m| m.id.clone()).collect();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut new_models: Vec<ModelProfile> = Vec::new();
-        for inp in inputs {
-            let mut id = inp.id.clone().unwrap_or_default().trim().to_string();
-            if id.is_empty() {
-                id = next_model_id(&cfg.models, &seen);
-            }
-            if !config::validate_model_id(&id) {
+        let existing_by_base: HashMap<String, String> = cfg
+            .providers
+            .iter()
+            .map(|p| (p.base_url.to_ascii_lowercase(), p.id.clone()))
+            .collect();
+        let mut new_providers: Vec<ProviderConfig> = Vec::new();
+        let mut used_pids: HashSet<String> = HashSet::new();
+        let mut used_ids: HashSet<String> = HashSet::new();
+        let mut used_actual: HashSet<String> = HashSet::new();
+        for inp in &inputs {
+            let base_raw = inp.base_url.as_deref().unwrap_or("").trim();
+            if base_raw.is_empty() {
                 return json_err(
                     StatusCode::BAD_REQUEST,
-                    "模型配置 ID 只能包含字母、数字、-、_，长度 1~64",
+                    format!("模型「{}」缺少服务商 API 地址", inp.model.as_deref().unwrap_or("")),
                 );
             }
-            if !seen.insert(id.clone()) {
-                return json_err(StatusCode::BAD_REQUEST, format!("模型配置 ID 重复：{id}"));
-            }
-            let mut m = cfg
-                .models
-                .iter()
-                .find(|m| m.id == id)
-                .cloned()
-                .unwrap_or_else(|| new_profile(id.clone()));
-            m.id = id.clone();
-            apply_model_input(&mut m, &inp);
-            if let Err(e) = config::validate_model_profile(&m) {
+            let base = config::normalize_base_url(base_raw);
+            if let Err(e) = config::validate_base_url(&base) {
                 return json_err(StatusCode::BAD_REQUEST, e);
             }
-            if inp.clear_api_key {
-                pending_keys.push((id.clone(), String::new()));
-            } else if let Some(k) = inp
+            let idx = if let Some(i) = new_providers
+                .iter()
+                .position(|p| p.base_url.eq_ignore_ascii_case(&base))
+            {
+                i
+            } else {
+                let pid = existing_by_base
+                    .get(&base.to_ascii_lowercase())
+                    .cloned()
+                    .filter(|id| !used_pids.contains(id))
+                    .unwrap_or_else(|| gen_unique_id("p", &used_pids));
+                used_pids.insert(pid.clone());
+                new_providers.push(ProviderConfig {
+                    id: pid,
+                    name: config::provider_name_from_url(&base),
+                    base_url: base.clone(),
+                    models: Vec::new(),
+                });
+                new_providers.len() - 1
+            };
+            let pm_inp = model_input_to_provider_model_input(inp);
+            let m = match build_new_model(&mut used_ids, &mut used_actual, &pm_inp) {
+                Ok(m) => m,
+                Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+            };
+            let pid = new_providers[idx].id.clone();
+            if let Some(k) = inp
                 .api_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if k.len() > 4096 {
-                    return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
+                if let Err(e) = validate_key_len(k) {
+                    return json_err(StatusCode::BAD_REQUEST, e);
                 }
-                pending_keys.push((id.clone(), k.to_string()));
+                pending_provider_keys.push((pid, k.to_string()));
+            } else if inp.clear_api_key {
+                pending_provider_keys.push((pid, String::new()));
             }
-            new_models.push(m);
+            new_providers[idx].models.push(m);
         }
-        removed_ids = old_ids.into_iter().filter(|id| !seen.contains(id)).collect();
-        cfg.models = new_models;
+        if new_providers.len() > config::MAX_PROVIDERS {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("服务商数量不能超过 {} 个", config::MAX_PROVIDERS),
+            );
+        }
+        cfg.providers = new_providers;
+        cfg.active_provider_id.clear();
+        // keep active_model_id; repair below
     }
 
-    // 2) Active model selection.
-    if let Some(v) = &upd.active_model_id {
-        let id = v.trim().to_string();
-        if !cfg.models.iter().any(|m| m.id == id) {
-            return json_err(StatusCode::BAD_REQUEST, format!("当前模型不存在：{id}"));
+    // 2) Active selection.
+    if let Some(mid) = upd
+        .active_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match cfg.find_model(mid) {
+            Some(r) => {
+                cfg.active_provider_id = r.provider.id;
+                cfg.active_model_id = r.model.id;
+            }
+            None => {
+                return json_err(StatusCode::BAD_REQUEST, format!("当前模型不存在：{mid}"));
+            }
         }
-        cfg.active_model_id = id;
-    } else if !cfg.models.iter().any(|m| m.id == cfg.active_model_id) {
-        cfg.active_model_id = cfg.models.first().map(|m| m.id.clone()).unwrap_or_default();
+    } else if let Some(pid) = upd
+        .active_provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(p) = cfg.providers.iter().find(|p| p.id == pid) else {
+            return json_err(StatusCode::BAD_REQUEST, format!("当前服务商不存在：{pid}"));
+        };
+        let keep_model = p.models.iter().any(|m| m.id == cfg.active_model_id);
+        cfg.active_provider_id = p.id.clone();
+        if !keep_model {
+            cfg.active_model_id = p.models.first().map(|m| m.id.clone()).unwrap_or_default();
+        }
+    } else if !cfg.providers.is_empty()
+        && !cfg
+            .providers
+            .iter()
+            .any(|p| p.id == cfg.active_provider_id && p.models.iter().any(|m| m.id == cfg.active_model_id))
+    {
+        if let Some(r) = cfg.find_model(&cfg.active_model_id).or_else(|| cfg.resolved_active()) {
+            cfg.active_provider_id = r.provider.id;
+            cfg.active_model_id = r.model.id;
+        }
     }
 
-    // 3) Legacy scalar model fields update the active profile only.
-    let active_id = cfg.active_model_id.clone();
-    if upd.provider_preset.is_some()
+    // 3) Legacy scalar model fields update/create the active provider/model.
+    let has_legacy_model_update = upd.provider_preset.is_some()
         || upd.base_url.is_some()
         || upd.model.is_some()
         || upd.context_window.is_some()
-        || upd.max_tokens.is_some()
-    {
-        if let Some(m) = cfg.models.iter_mut().find(|m| m.id == active_id) {
-            if let Some(v) = &upd.provider_preset {
-                m.provider_preset = v.trim().to_string();
-                if m.provider_preset.is_empty() {
-                    m.provider_preset = "custom".into();
-                }
+        || upd.max_tokens.is_some();
+    if has_legacy_model_update {
+        if cfg.providers.is_empty() {
+            let base = config::normalize_base_url(upd.base_url.as_deref().unwrap_or(""));
+            let actual = upd.model.as_deref().unwrap_or("").trim().to_string();
+            if base.is_empty() || actual.is_empty() {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "尚未配置服务商；首次配置需同时提供 base_url 与 model",
+                );
             }
-            if let Some(v) = &upd.base_url {
-                m.base_url = v.trim().to_string();
+            if let Err(e) = config::validate_base_url(&base) {
+                return json_err(StatusCode::BAD_REQUEST, e);
             }
+            let used_p = HashSet::new();
+            let pid = gen_unique_id("p", &used_p);
+            let mut used_m = HashSet::new();
+            let mid = gen_unique_id("m", &used_m);
+            used_m.insert(mid.clone());
+            let m = ProviderModel {
+                id: mid.clone(),
+                name: actual.clone(),
+                model: actual,
+                context_window: upd.context_window.unwrap_or(128000),
+                max_tokens: upd.max_tokens.unwrap_or(8192),
+            };
+            if let Err(e) = config::validate_provider_model(&m) {
+                return json_err(StatusCode::BAD_REQUEST, e);
+            }
+            cfg.providers.push(ProviderConfig {
+                id: pid.clone(),
+                name: config::provider_name_from_url(&base),
+                base_url: base,
+                models: vec![m],
+            });
+            cfg.active_provider_id = pid;
+            cfg.active_model_id = mid;
+        } else if let Some(active) = cfg.resolved_active() {
+            let old_pid = active.provider.id.clone();
+            let model_id = active.model.id.clone();
+            let old_base = active.provider.base_url.clone();
+            let mut m = active.model.clone();
             if let Some(v) = &upd.model {
                 m.model = v.trim().to_string();
             }
@@ -414,14 +1496,101 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
             if let Some(v) = upd.max_tokens {
                 m.max_tokens = v;
             }
+            if let Err(e) = config::validate_provider_model(&m) {
+                return json_err(StatusCode::BAD_REQUEST, e);
+            }
+            let duplicate_actual = cfg.providers.iter().any(|p| {
+                p.models.iter().any(|x| {
+                    !(p.id == old_pid && x.id == model_id) && x.model.trim() == m.model.trim()
+                })
+            });
+            if duplicate_actual {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "模型「{}」已存在于其他配置；同一模型只能对应一个链接和一个 API",
+                        m.model.trim()
+                    ),
+                );
+            }
+            let requested_base = upd
+                .base_url
+                .as_deref()
+                .map(config::normalize_base_url)
+                .filter(|b| !b.is_empty());
+            let new_pid;
+            if let Some(base) = requested_base {
+                if let Err(e) = config::validate_base_url(&base) {
+                    return json_err(StatusCode::BAD_REQUEST, e);
+                }
+                if base.eq_ignore_ascii_case(&old_base) {
+                    new_pid = old_pid.clone();
+                    if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == old_pid) {
+                        p.models.iter_mut().find(|x| x.id == model_id).map(|x| *x = m.clone());
+                        if let Some(v) = &upd.provider_preset {
+                            if !v.trim().is_empty() {
+                                p.name = v.trim().to_string();
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(other) = cfg
+                        .providers
+                        .iter()
+                        .find(|p| p.id != old_pid && p.base_url.eq_ignore_ascii_case(&base))
+                    {
+                        new_pid = other.id.clone();
+                        let target_pi = cfg.providers.iter().position(|p| p.id == new_pid).unwrap();
+                        if let Some(old_pi) = cfg.providers.iter().position(|p| p.id == old_pid) {
+                            cfg.providers[old_pi].models.retain(|x| x.id != model_id);
+                            if cfg.providers[old_pi].models.is_empty() {
+                                cfg.providers.remove(old_pi);
+                            }
+                        }
+                        let tpi = cfg.providers.iter().position(|p| p.id == new_pid).unwrap();
+                        cfg.providers[tpi].models.push(m.clone());
+                        let _ = target_pi;
+                    } else if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == old_pid) {
+                        p.base_url = base.clone();
+                        if p.name == config::provider_name_from_url(&old_base) || p.name.trim().is_empty() {
+                            p.name = config::provider_name_from_url(&base);
+                        }
+                        if let Some(v) = &upd.provider_preset {
+                            if !v.trim().is_empty() {
+                                p.name = v.trim().to_string();
+                            }
+                        }
+                        if let Some(x) = p.models.iter_mut().find(|x| x.id == model_id) {
+                            *x = m.clone();
+                        }
+                        new_pid = old_pid.clone();
+                    } else {
+                        new_pid = old_pid.clone();
+                    }
+                }
+            } else {
+                new_pid = old_pid.clone();
+                if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == old_pid) {
+                    if let Some(v) = &upd.provider_preset {
+                        if !v.trim().is_empty() {
+                            p.name = v.trim().to_string();
+                        }
+                    }
+                    if let Some(x) = p.models.iter_mut().find(|x| x.id == model_id) {
+                        *x = m.clone();
+                    }
+                }
+            }
+            cfg.active_provider_id = new_pid.clone();
+            cfg.active_model_id = model_id;
         }
     }
 
-    // 4) Keys: bulk per-model key updates, then legacy top-level api_key for active model.
-    for (id, key) in &pending_keys {
+    // 4) Apply pending legacy bulk keys, then top-level api_key for active provider.
+    for (pid, key) in &pending_provider_keys {
         if key.is_empty() {
-            config::delete_model_key(&app.var, id);
-        } else if let Err(e) = config::save_model_key(&app.var, id, key) {
+            config::delete_provider_key(&app.var, pid);
+        } else if let Err(e) = config::save_provider_key(&app.var, pid, key) {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     }
@@ -431,10 +1600,13 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if k.len() > 4096 {
-            return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
+        if let Err(e) = validate_key_len(k) {
+            return json_err(StatusCode::BAD_REQUEST, e);
         }
-        if let Err(e) = config::save_model_key(&app.var, &cfg.active_model_id, k) {
+        if cfg.active_provider_id.is_empty() {
+            return json_err(StatusCode::BAD_REQUEST, "尚未选择服务商，无法保存 API Key");
+        }
+        if let Err(e) = config::save_provider_key(&app.var, &cfg.active_provider_id, k) {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     }
@@ -459,17 +1631,29 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
         cfg.idle_timeout_min = v;
     }
 
+    if !cfg.providers.is_empty() {
+        let active_pid = cfg.active_provider_id.clone();
+        let active_mid = cfg.active_model_id.clone();
+        if !cfg
+            .providers
+            .iter()
+            .any(|p| p.id == active_pid && p.models.iter().any(|m| m.id == active_mid))
+        {
+            if let Some(r) = cfg.resolved_active() {
+                cfg.active_provider_id = r.provider.id;
+                cfg.active_model_id = r.model.id;
+            }
+        }
+    }
     config::sync_active_mirror(&mut cfg);
     if let Err(e) = persist_config(&app, &cfg, true) {
-        let status = if config::validate_config(&cfg).is_err() {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        return json_err(status, e);
+        return persist_err_response(&app, &cfg, e);
     }
-    for id in &removed_ids {
-        config::delete_model_key(&app.var, id);
+    let new_provider_ids = used_provider_ids(&cfg);
+    for old_pid in old_provider_ids {
+        if !new_provider_ids.contains(&old_pid) {
+            config::delete_provider_key(&app.var, &old_pid);
+        }
     }
     let root = cfg.workspace_root.clone();
     let _ = fs::create_dir_all(&root);
@@ -477,237 +1661,11 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
     Json(config_payload(&app)).into_response()
 }
 
-// ---------------------------------------------------------------------------
-// Model management REST (multi-model profiles, per-model params & API keys)
-// ---------------------------------------------------------------------------
-
-async fn api_list_models(State(app): State<Arc<AppState>>) -> Response {
-    let cfg = app.config_snapshot();
-    let models: Vec<Value> = cfg.models.iter().map(|m| model_view(&app, m)).collect();
-    Json(json!({
-        "ok": true,
-        "models": models,
-        "active_model_id": cfg.active_model_id,
-    }))
-    .into_response()
-}
-
-async fn api_create_model(
-    State(app): State<Arc<AppState>>,
-    Json(inp): Json<ModelInput>,
-) -> Response {
-    let _guard = app.config_write.lock().await;
-    let mut cfg = app.config_snapshot();
-    if cfg.models.len() >= 64 {
-        return json_err(StatusCode::BAD_REQUEST, "模型数量不能超过 64 个");
-    }
-    let mut id = inp.id.clone().unwrap_or_default().trim().to_string();
-    if id.is_empty() {
-        let empty = HashSet::new();
-        id = next_model_id(&cfg.models, &empty);
-    }
-    if !config::validate_model_id(&id) {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "模型配置 ID 只能包含字母、数字、-、_，长度 1~64",
-        );
-    }
-    if cfg.models.iter().any(|m| m.id == id) {
-        return json_err(StatusCode::BAD_REQUEST, format!("模型配置 ID 已存在：{id}"));
-    }
-    let mut m = new_profile(id.clone());
-    apply_model_input(&mut m, &inp);
-    if let Err(e) = config::validate_model_profile(&m) {
-        return json_err(StatusCode::BAD_REQUEST, e);
-    }
-    let activate = inp.activate.unwrap_or(cfg.models.is_empty());
-    cfg.models.push(m.clone());
-    if activate {
-        cfg.active_model_id = m.id.clone();
-    }
-    config::sync_active_mirror(&mut cfg);
-    if inp.clear_api_key {
-        config::delete_model_key(&app.var, &m.id);
-    }
-    if let Some(k) = inp
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if k.len() > 4096 {
-            return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
-        }
-        if let Err(e) = config::save_model_key(&app.var, &m.id, k) {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-    }
-    if let Err(e) = persist_config(&app, &cfg, activate) {
-        let status = if config::validate_config(&cfg).is_err() {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        return json_err(status, e);
-    }
-    app_log(&format!(
-        "已添加模型配置（id={} model={} preset={} active={}）",
-        m.id, m.model, m.provider_preset, activate
-    ));
-    let mut payload = config_payload(&app);
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("ok".into(), json!(true));
-        obj.insert("model".into(), model_view(&app, &m));
-    }
-    Json(payload).into_response()
-}
-
-async fn api_update_model(
-    State(app): State<Arc<AppState>>,
-    AxPath(id): AxPath<String>,
-    Json(inp): Json<ModelInput>,
-) -> Response {
-    let _guard = app.config_write.lock().await;
-    let mut cfg = app.config_snapshot();
-    let Some(idx) = cfg.models.iter().position(|m| m.id == id) else {
-        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{id}"));
-    };
-    let was_active = cfg.active_model_id == id;
-    let old_key = if was_active {
-        config::load_model_key(&app.var, &id).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let mut m = cfg.models[idx].clone();
-    apply_model_input(&mut m, &inp);
-    if let Err(e) = config::validate_model_profile(&m) {
-        return json_err(StatusCode::BAD_REQUEST, e);
-    }
-    let profile_changed = m != cfg.models[idx];
-    cfg.models[idx] = m.clone();
-    config::sync_active_mirror(&mut cfg);
-
-    // Only this model's key file is touched; other models stay untouched.
-    if inp.clear_api_key {
-        config::delete_model_key(&app.var, &id);
-    }
-    if let Some(k) = inp
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if k.len() > 4096 {
-            return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
-        }
-        if let Err(e) = config::save_model_key(&app.var, &id, k) {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-    }
-    let key_changed = if was_active {
-        old_key != config::load_model_key(&app.var, &id).unwrap_or_default()
-    } else {
-        false
-    };
-    let bump = was_active && (profile_changed || key_changed);
-    if let Err(e) = persist_config(&app, &cfg, bump) {
-        let status = if config::validate_config(&cfg).is_err() {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        return json_err(status, e);
-    }
-    app_log(&format!(
-        "已更新模型配置（id={} model={} active={} bump={}）",
-        m.id, m.model, was_active, bump
-    ));
-    let mut payload = config_payload(&app);
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("ok".into(), json!(true));
-        obj.insert("model".into(), model_view(&app, &m));
-    }
-    Json(payload).into_response()
-}
-
-async fn api_delete_model(
-    State(app): State<Arc<AppState>>,
-    AxPath(id): AxPath<String>,
-) -> Response {
-    let _guard = app.config_write.lock().await;
-    let mut cfg = app.config_snapshot();
-    let Some(idx) = cfg.models.iter().position(|m| m.id == id) else {
-        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{id}"));
-    };
-    if cfg.models.len() <= 1 {
-        return json_err(StatusCode::BAD_REQUEST, "至少需要保留一个模型，无法删除最后一个模型");
-    }
-    let was_active = cfg.active_model_id == id;
-    cfg.models.remove(idx);
-    if was_active {
-        cfg.active_model_id = cfg.models.first().map(|m| m.id.clone()).unwrap_or_default();
-    }
-    config::sync_active_mirror(&mut cfg);
-    if let Err(e) = persist_config(&app, &cfg, was_active) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    config::delete_model_key(&app.var, &id);
-    app_log(&format!(
-        "已删除模型配置（id={} active_switched={}）",
-        id, was_active
-    ));
-    let mut payload = config_payload(&app);
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("ok".into(), json!(true));
-        obj.insert("deleted_id".into(), json!(id));
-    }
-    Json(payload).into_response()
-}
-
-async fn api_activate_model(
-    State(app): State<Arc<AppState>>,
-    AxPath(id): AxPath<String>,
-) -> Response {
-    let _guard = app.config_write.lock().await;
-    let mut cfg = app.config_snapshot();
-    let Some(model) = cfg.models.iter().find(|m| m.id == id).cloned() else {
-        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{id}"));
-    };
-    let changed = cfg.active_model_id != id;
-    if changed {
-        cfg.active_model_id = id.clone();
-        config::sync_active_mirror(&mut cfg);
-        if let Err(e) = persist_config(&app, &cfg, true) {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-        let key = app.current_key();
-        app.audit.write(
-            json!({
-                "event": "model_switched",
-                "active_model_id": model.id,
-                "model": model.model,
-                "provider_preset": model.provider_preset,
-                "base_url": model.base_url,
-            }),
-            key.as_deref(),
-        );
-        app_log(&format!(
-            "当前模型已切换（id={} model={} preset={}）",
-            model.id, model.model, model.provider_preset
-        ));
-    }
-    let mut payload = config_payload(&app);
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("ok".into(), json!(true));
-        obj.insert("active_model".into(), model_view(&app, &model));
-    }
-    Json(payload).into_response()
-}
-
 #[derive(Deserialize, Default)]
 struct TestReq {
-    /// Test a specific saved model profile (uses its own endpoint/model/params/key).
+    /// Test a saved model config by its id (also accepts a provider id: first/active model).
     profile_id: Option<String>,
+    provider_id: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
@@ -715,55 +1673,138 @@ struct TestReq {
     max_tokens: Option<u32>,
 }
 
+fn models_env_json_for(
+    provider: Option<&ProviderConfig>,
+    selected_model: &str,
+    cw: u32,
+    mt: u32,
+) -> String {
+    let mut arr: Vec<Value> = provider
+        .map(|p| {
+            p.models
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": m.model,
+                        "name": m.display_name(),
+                        "contextWindow": m.context_window,
+                        "maxTokens": m.max_tokens,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !arr
+        .iter()
+        .any(|v| v.get("id").and_then(|x| x.as_str()) == Some(selected_model))
+    {
+        arr.push(json!({
+            "id": selected_model,
+            "name": selected_model,
+            "contextWindow": cw,
+            "maxTokens": mt,
+        }));
+    }
+    serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into())
+}
+
 async fn api_config_test(State(app): State<Arc<AppState>>, Json(req): Json<TestReq>) -> Response {
     let cfg = app.config_snapshot();
-    let profile = match req
+    let mut resolved: Option<config::ResolvedModel> = None;
+    if let Some(id) = req
         .profile_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(id) => match cfg.models.iter().find(|m| m.id == id).cloned() {
-            Some(p) => Some(p),
-            None => {
-                return Json(json!({"ok": false, "error": format!("模型配置不存在：{id}")}))
-                    .into_response()
+        if let Some(r) = cfg.find_model(id) {
+            resolved = Some(r);
+        } else if let Some(p) = cfg.find_provider(id) {
+            let m = p
+                .models
+                .iter()
+                .find(|m| m.id == cfg.active_model_id)
+                .or_else(|| p.models.first())
+                .cloned();
+            if let Some(m) = m {
+                resolved = Some(config::ResolvedModel {
+                    provider: p.clone(),
+                    model: m,
+                });
+            } else {
+                return Json(json!({"ok": false, "error": format!("服务商下没有可用模型：{id}")}))
+                    .into_response();
             }
-        },
-        None => None,
-    };
-    let base_profile = profile
-        .clone()
-        .or_else(|| cfg.active_model().cloned())
+        } else {
+            return Json(json!({"ok": false, "error": format!("模型或服务商配置不存在：{id}")}))
+                .into_response();
+        }
+    }
+    if resolved.is_none() {
+        if let Some(pid) = req
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match cfg.find_provider(pid) {
+                Some(p) => {
+                    let m = p
+                        .models
+                        .iter()
+                        .find(|m| m.id == cfg.active_model_id)
+                        .or_else(|| p.models.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    resolved = Some(config::ResolvedModel {
+                        provider: p.clone(),
+                        model: m,
+                    });
+                }
+                None => {
+                    return Json(json!({"ok": false, "error": format!("服务商配置不存在：{pid}")}))
+                        .into_response()
+                }
+            }
+        } else {
+            resolved = cfg.resolved_active();
+        }
+    }
+    let provider = resolved.as_ref().map(|r| r.provider.clone());
+    let base_profile = resolved
+        .as_ref()
+        .map(|r| r.model.clone())
         .unwrap_or_default();
     let base_url = req
         .base_url
-        .map(|s| s.trim().to_string())
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| base_profile.base_url.clone());
+        .map(str::to_string)
+        .unwrap_or_else(|| provider.as_ref().map(|p| p.base_url.clone()).unwrap_or_default());
     let model = req
         .model
-        .map(|s| s.trim().to_string())
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| base_profile.model.clone());
-    // Explicit key > selected profile's own key > active model key (legacy no-profile call).
+        .map(str::to_string)
+        .unwrap_or_else(|| base_profile.model.trim().to_string());
     let key = req
         .api_key
-        .map(|s| s.trim().to_string())
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .or_else(|| {
-            if let Some(p) = &profile {
-                config::load_model_key(&app.var, &p.id)
-            } else {
-                app.current_key()
-            }
+            provider
+                .as_ref()
+                .and_then(|p| config::load_provider_key(&app.var, &p.id))
         })
         .unwrap_or_default();
     let cw = req.context_window.unwrap_or(base_profile.context_window);
     let mt = req.max_tokens.unwrap_or(base_profile.max_tokens);
     if key.is_empty() {
-        return Json(json!({"ok": false, "error": "尚未配置 API Key"}))
-            .into_response();
+        return Json(json!({"ok": false, "error": "尚未配置 API Key"})).into_response();
     }
     if !(base_url.starts_with("http://") || base_url.starts_with("https://"))
         || base_url.chars().any(|c| c.is_whitespace())
@@ -783,10 +1824,12 @@ async fn api_config_test(State(app): State<Arc<AppState>>, Json(req): Json<TestR
         return Json(json!({"ok": false, "error": "最大输出 tokens 需在 256 ~ 131072 之间"}))
             .into_response();
     }
+    let models_json = models_env_json_for(provider.as_ref(), &model, cw, mt);
     let started = now_ms();
-    let res = run_model_test(&app, &base_url, &model, &key, cw, mt).await;
+    let res = run_model_test(&app, &base_url, &model, &key, cw, mt, &models_json).await;
     let elapsed = now_ms().saturating_sub(started);
-    let profile_id = profile.as_ref().map(|p| p.id.clone());
+    let profile_id = resolved.as_ref().map(|r| r.model.id.clone());
+    let provider_id = provider.as_ref().map(|p| p.id.clone());
     match res {
         Ok(reply) => Json(json!({
             "ok": true,
@@ -795,6 +1838,7 @@ async fn api_config_test(State(app): State<Arc<AppState>>, Json(req): Json<TestR
             "model": model,
             "base_url": base_url,
             "profile_id": profile_id,
+            "provider_id": provider_id,
         }))
         .into_response(),
         Err(e) => {
@@ -806,6 +1850,7 @@ async fn api_config_test(State(app): State<Arc<AppState>>, Json(req): Json<TestR
                 "model": model,
                 "base_url": base_url,
                 "profile_id": profile_id,
+                "provider_id": provider_id,
             }))
             .into_response()
         }
@@ -828,6 +1873,7 @@ async fn run_model_test(
     key: &str,
     context_window: u32,
     max_tokens: u32,
+    models_json: &str,
 ) -> Result<String, String> {
     let tmp = app
         .tmp_dir()
@@ -873,6 +1919,7 @@ async fn run_model_test(
     cmd.env("LING_CUSTOM_BASE_URL", base_url);
     cmd.env("LING_CUSTOM_API_KEY", key);
     cmd.env("LING_CUSTOM_MODEL", model);
+    cmd.env("LING_CUSTOM_MODELS", models_json);
     cmd.env("LING_CUSTOM_CONTEXT_WINDOW", context_window.to_string());
     cmd.env("LING_CUSTOM_MAX_TOKENS", max_tokens.to_string());
     let err_file = fs::File::create(tmp.join("err.log")).map_err(|e| e.to_string())?;
@@ -1313,7 +2360,8 @@ async fn handle_ws_client_msg(app: &Arc<AppState>, sess: &Arc<Session>, v: Value
         "prompt" => {
             let message = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
             let behavior = v.get("behavior").and_then(|b| b.as_str());
-            if let Err(e) = session::send_prompt(app, sess, message, behavior).await {
+            let images = v.get("images").cloned();
+            if let Err(e) = session::send_prompt(app, sess, message, behavior, images.as_ref()).await {
                 let key = app.current_key();
                 let msg = mask_secret(&e, key.as_deref().unwrap_or(""));
                 session::emit(sess, json!({"type": "error", "message": msg, "scope": "prompt"}));

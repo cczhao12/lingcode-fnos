@@ -1,15 +1,32 @@
 export type PermissionMode = "off" | "auto" | "smart" | "strict";
 
-export interface ModelProfile {
+export interface ProviderModel {
   id: string;
   name: string;
-  provider_preset: string;
-  base_url: string;
   model: string;
   context_window: number;
   max_tokens: number;
+  /** Present on flattened model views. */
+  provider_id?: string;
+  provider_name?: string;
+  provider_preset?: string;
+  base_url?: string;
   has_api_key?: boolean;
+  is_active?: boolean;
 }
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  base_url: string;
+  has_api_key?: boolean;
+  is_active?: boolean;
+  model_count?: number;
+  models: ProviderModel[];
+}
+
+/** Flattened model view returned by /api/models and top-level payload.models. */
+export type ModelProfile = ProviderModel;
 
 export interface Config {
   provider_preset: string;
@@ -23,9 +40,10 @@ export interface Config {
   context_window: number;
   max_tokens: number;
   idle_timeout_min: number;
-  /** Multi-model registry (mirrors the active model in scalar fields above). */
-  models?: ModelProfile[];
+  providers?: ProviderConfig[];
+  active_provider_id?: string;
   active_model_id?: string;
+  models?: ModelProfile[];
 }
 
 export interface CgroupStatus {
@@ -36,8 +54,11 @@ export interface CgroupStatus {
 
 export interface ConfigPayload {
   config: Config;
+  providers?: ProviderConfig[];
   models?: ModelProfile[];
+  active_provider_id?: string;
   active_model_id?: string;
+  active_provider?: ProviderConfig | null;
   active_model?: ModelProfile | null;
   has_api_key: boolean;
   permission_mode: PermissionMode;

@@ -10,7 +10,9 @@
 - **审批桥**：扩展 `ctx.ui.select` → RPC `extension_ui_request` → 后端 pending 表 + WebSocket 审批卡片 + 60s 超时 fail-close；无在线前端 / 切回 `off` 立即 `cancelled:true`。
 - **会话**：流式回复、工具调用折叠卡、关闭页面任务不中断、重连 `get_messages` 重建历史、空闲回收、服务重启后 `--session <file>` 续聊。
 - **运维**：cgroup v2 内存/CPU 限额（默认 3 GiB / 2 核）、回合结束 `chown -R --from=root:root cczhao12:Users <cwd>`（带路径防呆）、`audit.log` 审计（20 MiB 轮转、自动脱敏 Key）。
-- **模型**：OpenAI 兼容自定义端点（预设 SCNet / 蚂蚁 MaaS / ModelScope / 自定义）。支持**多模型配置**：同一供应商下可添加多个模型，每个模型独立保存端点、模型 ID、上下文窗口、最大输出与 API Key；切换当前模型后，新的请求按该模型配置启动/重建 Ling 子进程。旧版单模型 `config.json` 与 `secrets/api_key` 自动迁移，旧字段继续作为当前模型镜像保留。API Key 仅存 `var/secrets/models/<id>.key`（0600，目录 0700）并以环境变量注入子进程，不出现在命令行、日志或前端回显中。
+- **服务商与模型**：不内置任何预留/占位服务商预设。每个服务商统一配置**一个 API 地址 + 一个 API Key**，其下可添加多个模型（各自独立保存模型 ID、上下文窗口、最大输出）；同一模型只能对应一个链接和一个 API，重复链接或重复模型会被拒绝。切换模型后新的请求按所选模型及所属服务商配置启动/重建 Ling 子进程，并在 Ling 侧一次性注册该服务商下全部模型。旧版扁平 `models[]` / 单模型 `config.json` 与 `secrets/models/*.key`、`secrets/api_key` 自动迁移到 `providers[]` 与 `secrets/providers/<id>.key`（0600，目录 0700）。API Key 不会出现在命令行、日志、审计或前端响应中。
+- **图片附件**：任务输入框支持 `Ctrl+V` 直接粘贴剪贴板图片（或点击图片按钮选择文件），显示缩略预览，可逐张移除；发送时随任务作为 Ling prompt 的 `images` 提交并在对话中展示图片附件。限制：最多 4 张、单张 ≤ 5MB、支持 PNG / JPEG / WebP / GIF。
+- **任务输入**：任务对话框支持图片附件、`Enter` 发送、`Shift+Enter` 换行、运行中 `steer` 插话或 `followUp` 排队。
 - **安全边界**：正式模式只监听 `${TRIM_APPDEST}/app.sock`（权限 0666 供网关连接）；所有请求必须带 `X-Trim-Userid` 且 `X-Trim-Isadmin: true`（仅管理员）；WebSocket 校验同源 `Origin`。
 
 ## 仓库结构
@@ -38,8 +40,8 @@ lingcode-fnos/
 
 | 路径 | 内容 |
 |---|---|
-| `config.json` | `models[]` 多模型列表（每项 `id/name/provider_preset/base_url/model/context_window/max_tokens`）、`active_model_id`；旧版顶层模型字段（`provider_preset/base_url/model/context_window/max_tokens`）作为当前模型镜像保留；工作目录、chown 目标、cgroup 限额、审批超时、空闲回收 |
-| `secrets/models/<id>.key` | 每个模型独立的 API Key（目录 0700、文件 0600）；旧版 `secrets/api_key` 启动时一次性迁移到 `secrets/models/default.key` 并保留原文件（`secrets/.legacy_key_migrated` 防止清空后回填） |
+| `config.json` | `providers[]` 服务商列表：每项 `id/name/base_url/models[]`，`models[]` 每项 `id/name/model/context_window/max_tokens`；`active_provider_id`、`active_model_id`；旧版顶层模型字段（`provider_preset/base_url/model/context_window/max_tokens`）作为当前模型镜像保留；工作目录、chown 目标、cgroup 限额、审批超时、空闲回收 |
+| `secrets/providers/<id>.key` | 每个服务商统一的 API Key（目录 0700、文件 0600）；旧版 `secrets/models/<model>.key` / `secrets/api_key` 仅在首次迁移时读取并写入服务商 Key，之后清空 Key 不会被旧文件回填 |
 | `permission-mode` | 单行 `off/auto/smart/strict`，缺失时创建为 `off` |
 | `rules.json` | 规则与白名单（默认 6 条精简内置规则：`rm -rf`、写系统路径、`.ssh`、下载管道执行、改系统目录权限、磁盘破坏操作） |
 | `sessions.json`、`sessions/` | 会话元数据；Ling 原生 session JSONL（`<ISO时间>_<uuid>.jsonl`） |
@@ -81,14 +83,18 @@ cargo test --target x86_64-unknown-linux-musl --no-run
 # 新版多模型：/api/models 增删改、/api/models/<id>/activate 切换、/api/config/test 传 profile_id 测试指定模型
 ```
 
-### 多模型配置与旧版兼容
+### 服务商-模型配置与旧版兼容
 
-- `GET /api/config` 返回 `config`（含 `models[]`、`active_model_id` 与旧版镜像字段）、顶层 `models[]`、`active_model`、`has_api_key`；模型对象只含 `has_api_key` 布尔值，绝不返回 Key 明文。
-- `POST /api/models` 新增（可带 `activate:true`）；`PUT/PATCH /api/models/<id>` 仅更新该模型并保留未提供的字段；`DELETE /api/models/<id>` 删除模型及其独立 Key（至少保留一个模型）；`POST/PUT /api/models/<id>/activate` 切换当前模型。
-- `PUT /api/config` 兼容旧客户端：`base_url/model/provider_preset/context_window/max_tokens` 仅更新当前模型，`api_key` 仅写入当前模型独立 Key；同时支持 `{ "models":[...], "active_model_id":"..." }`，每个模型项可带独立 `api_key`。
-- `POST /api/config/test` 支持 `{ "profile_id": "<模型配置 id>" }` 测试指定模型（使用该模型自己的端点/模型/Key/参数）；不传时沿用当前模型（旧行为）。
-- 迁移：旧的扁平 `config.json` 在启动时自动生成 `models:[{id:"default",...}]` 与 `active_model_id:"default"`；`secrets/api_key` 复制为 `secrets/models/default.key`；之后清空/删除该模型 Key 不会被旧文件回填。
-- 校验：模型 ID 限 `[A-Za-z0-9_-]{1,64}` 且唯一；`base_url` 必须 http(s) 且无空白；`context_window` 4096~2000000；`max_tokens` 256~131072；最多 64 个模型。
+- `GET /api/config` 返回 `config`（含 `providers[]`、`active_provider_id`、`active_model_id` 与旧版镜像字段）、顶层 `providers[]`/`models[]`（扁平视图）、`active_provider`、`active_model`、`has_api_key`；Key 只以 `has_api_key` 布尔值返回，绝不返回明文。
+- 服务商/模型接口：
+  - `GET/POST /api/providers`、`GET/PUT/PATCH/DELETE /api/providers/<id>`：服务商级 `name/base_url/api_key/clear_api_key`；同一归一化 `base_url` 只允许一个服务商。
+  - `POST /api/providers/<id>/models`、`PUT/PATCH/DELETE /api/providers/<id>/models/<mid>`：模型级 `name/model/context_window/max_tokens`；模型链接与 Key 复用所属服务商，模型级不再保存重复链接/Key。
+  - `POST/PUT /api/providers/<id>/models/<mid>/activate`：在服务商下切换当前模型（同时更新 `active_provider_id` 与 `active_model_id`）。
+- 旧版兼容：`GET/POST /api/models`、`PUT/PATCH/DELETE /api/models/<id>`、`POST /api/models/<id>/activate` 仍然可用，按 `base_url` 自动归并到已有服务商（不会产生重复服务商项）；`PUT /api/config` 的旧模型字段更新当前模型，`{ "models":[...], "active_model_id":"..." }` 按 `base_url` 分组重建服务商；`api_key` 写入当前服务商。
+- `POST /api/config/test` 支持 `profile_id`（模型配置 id，也接受服务商 id 取首个/当前模型）与 `provider_id`；不传时测试当前模型。
+- 迁移：启动时读取旧版扁平 `models[]`（或更早的单模型字段），按归一化 `base_url` 分组为 `providers[]`，保留模型配置 ID 与当前选择；旧 Key 按当前模型优先复制为 `secrets/providers/<id>.key`，旧文件保留作回滚备份。重复 `base_url` 服务商与重复 API 模型会被合并/去重。
+- 校验：服务商/模型配置 ID 限 `[A-Za-z0-9_-]{1,64}` 且唯一；`base_url` 必须 http(s)、无空白、忽略末尾 `/` 后不可重复；实际模型 ID 全局唯一（同一模型只能对应一个链接和一个 API）；`context_window` 4096~2000000；`max_tokens` 256~131072；最多 32 个服务商 / 64 个模型；每个服务商至少保留一个模型。
+- 全新安装不预置任何占位服务商或默认模型，需在设置中添加真实服务商与模型。
 
 `--dev` 仅允许配合 `--tcp 127.0.0.1:<port>`，跳过 `X-Trim-*` 与 Origin 校验用于本地联调；正式运行不带 `--dev/--tcp`，只监听 Unix Socket。
 
@@ -116,15 +122,16 @@ bash scripts/build-fpk.sh \
 
 ### 首次使用
 
-1. 打开桌面「LingCode 编程助手」图标 → ⚙ 设置 → 「模型」分区管理模型（左侧列表切换编辑/新增/删除，右侧独立配置端点、模型 ID、API Key、上下文/最大输出）→ **保存并测试**（后端用该模型自己的配置拉起临时 Ling 子进程跑一次短 prompt 验证）。顶栏模型胶囊可快速切换当前模型。
-2. 默认权限为「关闭模式」；需要审批时在顶栏切到 自动 / 智能 / 严格。
-3. 高级规则在设置抽屉底部折叠区，仅自动/智能/严格模式生效。
+1. 打开桌面「LingCode 编程助手」图标 → ⚙ 设置 → 「模型」分区：先点击「添加服务商」填写服务商名称（可选）、API 地址、API Key 和首个模型；保存后在服务商下继续「添加模型」并调整上下文/最大输出。每个服务商仅维护一个链接与一个 Key，模型列表支持「设为当前 / 编辑 / 保存并测试 / 删除」。顶栏模型胶囊按服务商分组快速切换当前模型。
+2. 任务输入框直接 `Ctrl+V` 粘贴图片（或点击图片图标选择文件），缩略预览后随任务一起提交；支持最多 4 张、单张 ≤ 5MB。
+3. 默认权限为「关闭模式」；需要审批时在顶栏切到 自动 / 智能 / 严格。
+4. 高级规则在设置弹窗「高级规则」分区，仅自动/智能/严格模式生效。
 
-## 本机（部署侧）预设值
+## 默认运行参数（与模型配置无关）
 
 - 默认工作目录：`/vol1/1000/lingcode-workspaces`（首次启动自动创建并属主归一为 `cczhao12:Users`）
 - chown 目标：`cczhao12:Users`
-- 默认模型：SCNet `https://api.scnet.cn/api/llm/v1` / `SCNet-Max`
+- 服务商/模型：**无内置占位或默认项**；升级时由旧 `config.json` 自动迁移，全新安装为空状态等待添加
 - 资源限额：内存 3 GiB、CPU 200%（`memory.max=3221225472`、`cpu.max=200000 100000`）
 - 审批超时：60 秒；空闲回收：30 分钟
 - 包内 `cmd/main` 以 `config/privilege` 的 `run-as: root` 启动；`status` 运行中退出码 0、未运行 3。
