@@ -3,7 +3,7 @@ use crate::config::{self, RulesFile};
 use crate::session::{self, Session};
 use crate::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxPath, Query, State};
+use axum::extract::{OriginalUri, Path as AxPath, Query, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -24,7 +24,7 @@ fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({"error": msg.into()}))).into_response()
 }
 
-pub fn build_router(app: Arc<AppState>) -> Router {
+fn api_and_static_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/me", get(api_me))
         .route("/api/config", get(api_get_config).put(api_put_config))
@@ -40,6 +40,17 @@ pub fn build_router(app: Arc<AppState>) -> Router {
         )
         .route("/api/ws", get(ws_handler))
         .fallback(static_handler)
+}
+
+pub fn build_router(app: Arc<AppState>) -> Router {
+    // fnOS 统一网关转发时可能保留 /app/<appname> 前缀，也可能已经剥离：
+    // 顶层同时挂载「带前缀（nest）」与「不带前缀」两套完全相同的路由，
+    // 由 axum 路由器在中间件之前完成匹配（Router::layer 在路由之后执行，不能靠中间件改路径）。
+    let mut router = api_and_static_routes();
+    if !app.base_path.is_empty() {
+        router = router.nest(&app.base_path, api_and_static_routes());
+    }
+    router
         .layer(middleware::from_fn_with_state(app.clone(), pre_mw))
         .with_state(app)
 }
@@ -79,7 +90,7 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
     !oh.is_empty() && !hh.is_empty() && oh == hh
 }
 
-async fn pre_mw(State(app): State<Arc<AppState>>, mut req: axum::extract::Request, next: Next) -> Response {
+async fn pre_mw(State(app): State<Arc<AppState>>, req: axum::extract::Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
 
     if !app.dev_mode {
@@ -107,34 +118,7 @@ async fn pre_mw(State(app): State<Arc<AppState>>, mut req: axum::extract::Reques
         }
     }
 
-    // 3) Base-path compatibility: accept both /app/<name>/... and /...
-    let bp = &app.base_path;
-    if !bp.is_empty() {
-        if path == *bp {
-            if req.method() == Method::GET || req.method() == Method::HEAD {
-                let target = match req.uri().query() {
-                    Some(q) => format!("{bp}/?{q}"),
-                    None => format!("{bp}/"),
-                };
-                return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, target)]).into_response();
-            }
-            return json_err(StatusCode::NOT_FOUND, "not found");
-        }
-        if let Some(rest) = path.strip_prefix(&format!("{bp}/")) {
-            let pq = match req.uri().query() {
-                Some(q) => format!("/{rest}?{q}"),
-                None => format!("/{rest}"),
-            };
-            if let Ok(pq) = pq.parse::<axum::http::uri::PathAndQuery>() {
-                let mut parts = req.uri().clone().into_parts();
-                parts.path_and_query = Some(pq);
-                if let Ok(uri) = Uri::from_parts(parts) {
-                    *req.uri_mut() = uri;
-                }
-            }
-        }
-    }
-
+    let _ = &path;
     next.run(req).await
 }
 
@@ -928,11 +912,26 @@ fn serve_index(app: &AppState) -> Response {
     }
 }
 
-async fn static_handler(State(app): State<Arc<AppState>>, method: Method, uri: Uri) -> Response {
+async fn static_handler(
+    State(app): State<Arc<AppState>>,
+    OriginalUri(orig_uri): OriginalUri,
+    method: Method,
+    uri: Uri,
+) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return json_err(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let raw_path = uri.path();
+    // /app/<name> without trailing slash -> redirect so relative JS/CSS assets resolve correctly.
+    // Inside a nested router `uri` is already stripped, so also consult OriginalUri.
+    let hit_base = raw_path == app.base_path || orig_uri.path() == app.base_path;
+    if !app.base_path.is_empty() && hit_base {
+        let target = match uri.query() {
+            Some(q) => format!("{}/?{q}", app.base_path),
+            None => format!("{}/", app.base_path),
+        };
+        return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, target)]).into_response();
+    }
     let rel = raw_path.trim_start_matches('/');
     if rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
         return json_err(StatusCode::BAD_REQUEST, "非法路径");
