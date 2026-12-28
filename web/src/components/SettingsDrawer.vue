@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { reactive, ref, watch, onMounted } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "../api";
+import Icon from "./Icon.vue";
 import type { ConfigPayload, RulesFile, Rule, WhitelistEntry } from "../types";
 
 const props = defineProps<{ payload: ConfigPayload }>();
@@ -8,6 +9,9 @@ const emit = defineEmits<{
   (e: "close"): void;
   (e: "saved", payload: ConfigPayload): void;
 }>();
+
+type TabId = "model" | "runtime" | "rules";
+const activeTab = ref<TabId>("model");
 
 const model = reactive({
   provider_preset: props.payload.config.provider_preset || "scnet",
@@ -59,6 +63,15 @@ function pickPreset(p: (typeof presets)[number]) {
   }
 }
 
+function presetHost(p: (typeof presets)[number]): string {
+  if (p.id === "custom") return "任意 OpenAI 兼容端点";
+  try {
+    return new URL(p.base_url).host;
+  } catch {
+    return p.base_url;
+  }
+}
+
 const busy = ref<string>("");
 const modelMsg = ref<{ ok: boolean; text: string } | null>(null);
 const envMsg = ref<{ ok: boolean; text: string } | null>(null);
@@ -90,7 +103,7 @@ async function saveModelOnly(): Promise<ConfigPayload | null> {
 
 async function saveModel() {
   const res = await saveModelOnly();
-  if (res) modelMsg.value = { ok: true, text: "已保存" };
+  if (res) modelMsg.value = { ok: true, text: "模型配置已保存" };
 }
 
 async function saveAndTest() {
@@ -128,7 +141,7 @@ async function saveEnv() {
       },
     });
     emit("saved", res);
-    envMsg.value = { ok: true, text: "已保存" };
+    envMsg.value = { ok: true, text: "运行环境配置已保存" };
   } catch (e: any) {
     envMsg.value = { ok: false, text: e?.message || String(e) };
   } finally {
@@ -249,205 +262,399 @@ async function saveRules() {
   }
 }
 
+const tabs = computed(() => [
+  { id: "model" as TabId, icon: "sparkles", title: "模型", desc: "端点、密钥与上下文" },
+  { id: "runtime" as TabId, icon: "sliders", title: "运行环境", desc: "目录、限额与回收", dot: props.payload.cgroup.ok ? "ok" : "warn" },
+  {
+    id: "rules" as TabId,
+    icon: "shield",
+    title: "高级规则",
+    desc: "审批规则与白名单",
+    badge: rulesLoaded.value ? String(rulesData.value.rules.length) : "",
+  },
+]);
+
+const ACTION_LABEL: Record<string, string> = { ask: "审批 ask", deny: "拦截 deny", allow: "放行 allow" };
+
 onMounted(loadRules);
 </script>
 
 <template>
-  <div class="drawer-mask" @click.self="emit('close')">
-    <aside class="drawer">
-      <header class="drawer-head">
-        <h2>设置</h2>
-        <button class="icon-btn" title="关闭" @click="emit('close')">✕</button>
+  <div class="modal-mask" @click.self="emit('close')">
+    <div class="settings-modal" role="dialog" aria-modal="true" aria-label="设置">
+      <header class="settings-head">
+        <div class="settings-title">
+          <span class="settings-ico"><Icon name="settings" :size="19" /></span>
+          <div class="settings-title-text">
+            <h2>设置</h2>
+            <p>LingCode 编程助手 · 模型、运行环境与权限规则</p>
+          </div>
+        </div>
+        <button class="icon-btn" type="button" title="关闭" @click="emit('close')">
+          <Icon name="x" :size="18" />
+        </button>
       </header>
-      <div class="drawer-body">
-        <!-- 模型 -->
-        <section class="card">
-          <h3>模型</h3>
-          <div class="preset-row">
-            <button
-              v-for="p in presets"
-              :key="p.id"
-              class="chip"
-              :class="{ active: model.provider_preset === p.id }"
-              type="button"
-              @click="pickPreset(p)"
-            >
-              {{ p.label }}
-            </button>
-          </div>
-          <label class="field">
-            <span>API 地址</span>
-            <input v-model="model.base_url" type="url" placeholder="https://api.scnet.cn/api/llm/v1" autocomplete="off" />
-          </label>
-          <label class="field">
-            <span>模型 ID</span>
-            <input v-model="model.model" type="text" placeholder="SCNet-Max" autocomplete="off" />
-          </label>
-          <label class="field">
-            <span>API Key</span>
-            <input
-              v-model="model.api_key"
-              type="password"
-              :placeholder="payload.has_api_key ? '已配置（留空不修改）' : '请输入 API Key'"
-              autocomplete="new-password"
-            />
-            <small class="hint">Key 仅保存在服务器 secrets 目录（0600），通过环境变量传给 Ling，不会回显到前端。</small>
-          </label>
-          <div class="grid2">
-            <label class="field">
-              <span>上下文窗口</span>
-              <input v-model.number="model.context_window" type="number" min="4096" step="1024" />
-            </label>
-            <label class="field">
-              <span>最大输出 tokens</span>
-              <input v-model.number="model.max_tokens" type="number" min="256" step="256" />
-            </label>
-          </div>
-          <div class="btn-row">
-            <button class="btn" :disabled="busy !== ''" @click="saveModel">保存</button>
-            <button class="btn primary" :disabled="busy !== ''" @click="saveAndTest">
-              {{ busy === "test" ? "测试中…" : "保存并测试" }}
-            </button>
-          </div>
-          <p v-if="modelMsg" class="msg" :class="modelMsg.ok ? 'ok' : 'err'">{{ modelMsg.text }}</p>
-        </section>
 
-        <!-- 运行环境 -->
-        <section class="card">
-          <h3>工作目录与资源限额</h3>
-          <label class="field">
-            <span>工作目录（同时作为 chown 允许根目录）</span>
-            <input v-model="env.workspace_root" type="text" placeholder="/vol1/1000/lingcode-workspaces" autocomplete="off" />
-          </label>
-          <label class="field">
-            <span>chown 目标账号（每轮结束后把 root 新建文件归一到此属主）</span>
-            <input v-model="env.chown_target" type="text" placeholder="cczhao12:Users" autocomplete="off" />
-          </label>
-          <div class="grid2">
-            <label class="field">
-              <span>内存限额（GiB）</span>
-              <input v-model.number="env.memory_gib" type="number" min="0.25" max="64" step="0.25" />
-            </label>
-            <label class="field">
-              <span>CPU 限额（核）</span>
-              <input v-model.number="env.cpu_cores" type="number" min="0.1" max="16" step="0.1" />
-            </label>
-            <label class="field">
-              <span>审批超时（秒）</span>
-              <input v-model.number="env.approval_timeout_sec" type="number" min="5" max="600" step="5" />
-            </label>
-            <label class="field">
-              <span>空闲回收（分钟）</span>
-              <input v-model.number="env.idle_timeout_min" type="number" min="1" max="1440" step="1" />
-            </label>
+      <div class="settings-body">
+        <nav class="settings-nav" aria-label="设置分区">
+          <button
+            v-for="t in tabs"
+            :key="t.id"
+            type="button"
+            class="nav-item"
+            :class="{ active: activeTab === t.id }"
+            @click="activeTab = t.id"
+          >
+            <span class="nav-ico"><Icon :name="t.icon" :size="17" /></span>
+            <span class="nav-text">
+              <strong>{{ t.title }}</strong>
+              <small>{{ t.desc }}</small>
+            </span>
+            <span v-if="t.dot" class="nav-dot" :class="t.dot"></span>
+            <span v-if="t.badge" class="nav-badge">{{ t.badge }}</span>
+          </button>
+          <div class="nav-foot">
+            <p><Icon name="info" :size="13" /> 默认「关闭模式」下不会读取规则、不会弹窗，所有工具调用直接执行。</p>
           </div>
-          <p class="msg" :class="payload.cgroup.ok ? 'ok' : 'err'">
-            cgroup 限额：{{ payload.cgroup.ok ? "已生效" : "未生效" }}（{{ payload.cgroup.message }}）
-          </p>
-          <p v-if="!payload.runtime_exists" class="msg err">未找到 Ling 运行时，请检查安装包是否完整。</p>
-          <div class="btn-row">
-            <button class="btn primary" :disabled="busy !== ''" @click="saveEnv">保存</button>
-          </div>
-          <p v-if="envMsg" class="msg" :class="envMsg.ok ? 'ok' : 'err'">{{ envMsg.text }}</p>
-        </section>
+        </nav>
 
-        <!-- 高级规则 -->
-        <details class="card rules-card">
-          <summary>高级规则（仅自动 / 智能 / 严格模式生效）</summary>
-          <p class="hint">
-            默认「关闭模式」下不会读取规则、不会弹窗。切到自动 / 智能 / 严格后，工具调用会按这里的规则判定：ask 弹审批、deny 直接拦截、allow 直接放行；白名单可跳过对应规则（exact 为完全匹配，regex 为正则）。
-          </p>
-          <template v-if="rulesLoaded">
-            <h4>规则</h4>
-            <div v-for="(r, idx) in rulesData.rules" :key="r.id" class="rule-item">
-              <div class="rule-line">
-                <label class="switch">
-                  <input type="checkbox" v-model="r.enabled" />
-                  <span></span>
-                </label>
-                <strong>{{ r.name || r.id }}</strong>
-                <code>{{ r.id }}</code>
-                <select v-model="r.action" class="mini">
-                  <option value="ask">ask 审批</option>
-                  <option value="deny">deny 拦截</option>
-                  <option value="allow">allow 放行</option>
-                </select>
-                <select v-model="r.severity" class="mini">
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                </select>
-                <button class="icon-btn danger" title="删除规则" type="button" @click="delRule(idx)">✕</button>
-              </div>
-              <div class="rule-pattern">
-                <span class="tag">工具 {{ (r.tools || []).join(", ") }}</span>
-                <span class="tag">字段 {{ r.field }}</span>
-                <code class="pattern">{{ r.pattern }}</code>
-              </div>
+        <div class="settings-panel">
+          <!-- ============ 模型 ============ -->
+          <section v-show="activeTab === 'model'" class="panel-section">
+            <div class="panel-head">
+              <h3>模型接入</h3>
+              <p>通过扩展注册 OpenAI 兼容自定义 Provider（<code>fnos-custom</code>），由 Ling 子进程直接请求模型端点。</p>
             </div>
 
-            <div class="add-box">
+            <div class="form-card">
+              <div class="field-label">服务商预设</div>
+              <div class="preset-grid">
+                <button
+                  v-for="p in presets"
+                  :key="p.id"
+                  type="button"
+                  class="preset-tile"
+                  :class="{ active: model.provider_preset === p.id }"
+                  @click="pickPreset(p)"
+                >
+                  <span class="preset-check"><Icon v-if="model.provider_preset === p.id" name="check" :size="12" :stroke-width="2.6" /></span>
+                  <strong>{{ p.label }}</strong>
+                  <small>{{ presetHost(p) }}</small>
+                </button>
+              </div>
+
+              <div class="field">
+                <label for="set-base-url">API 地址</label>
+                <div class="input-wrap">
+                  <Icon name="globe" :size="15" />
+                  <input id="set-base-url" v-model="model.base_url" type="url" placeholder="https://api.scnet.cn/api/llm/v1" autocomplete="off" spellcheck="false" />
+                </div>
+              </div>
+
               <div class="grid2">
-                <input v-model="newRule.id" placeholder="id（可留空自动生成）" />
-                <input v-model="newRule.name" placeholder="名称" />
-                <input v-model="newRule.tools" placeholder="适用工具，逗号分隔（bash,write,*）" />
-                <select v-model="newRule.field">
-                  <option value="command">字段：command（bash 命令）</option>
-                  <option value="path">字段：path（写入路径）</option>
-                  <option value="content">字段：content（写入内容）</option>
-                  <option value="any">字段：any（全部参数）</option>
-                </select>
-                <select v-model="newRule.action">
-                  <option value="ask">动作：ask 审批</option>
-                  <option value="deny">动作：deny 拦截</option>
-                  <option value="allow">动作：allow 放行</option>
-                </select>
-                <select v-model="newRule.severity">
-                  <option value="low">级别：low</option>
-                  <option value="medium">级别：medium</option>
-                  <option value="high">级别：high</option>
-                </select>
+                <div class="field">
+                  <label for="set-model-id">模型 ID</label>
+                  <div class="input-wrap">
+                    <Icon name="sparkles" :size="15" />
+                    <input id="set-model-id" v-model="model.model" type="text" placeholder="SCNet-Max" autocomplete="off" spellcheck="false" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="set-api-key">API Key</label>
+                  <div class="input-wrap">
+                    <Icon name="key" :size="15" />
+                    <input
+                      id="set-api-key"
+                      v-model="model.api_key"
+                      type="password"
+                      :placeholder="payload.has_api_key ? '已配置（留空不修改）' : '请输入 API Key'"
+                      autocomplete="new-password"
+                    />
+                  </div>
+                </div>
               </div>
-              <input v-model="newRule.pattern" placeholder="匹配正则（不区分大小写），例如 rm\s+-rf" />
-              <button class="btn small" type="button" @click="addRule">＋ 添加规则</button>
-            </div>
+              <p class="field-hint"><Icon name="lock" :size="12" /> Key 仅保存在服务器 <code>secrets/api_key</code>（权限 0600），通过环境变量传给 Ling，不会回显到前端、日志或审计中。</p>
 
-            <h4>白名单</h4>
-            <p v-if="rulesData.whitelist.length === 0" class="hint">暂无白名单。审批卡片上可一键加入，或在下方手动添加。</p>
-            <div v-for="(w, idx) in rulesData.whitelist" :key="w.id" class="rule-item wl-item">
-              <div class="rule-line">
-                <span class="tag">{{ w.rule_id || "*" }}</span>
-                <span class="tag">{{ w.kind === "regex" ? "正则" : "完全匹配" }}</span>
-                <code class="pattern">{{ w.pattern }}</code>
-                <span v-if="w.note" class="hint">{{ w.note }}</span>
-                <button class="icon-btn danger" title="删除白名单" type="button" @click="delWl(idx)">✕</button>
-              </div>
-            </div>
-            <div class="add-box">
               <div class="grid2">
-                <select v-model="newWl.rule_id">
-                  <option value="*">全部规则（*）</option>
-                  <option v-for="r in rulesData.rules" :key="r.id" :value="r.id">{{ r.name || r.id }}（{{ r.id }}）</option>
-                </select>
-                <select v-model="newWl.kind">
-                  <option value="exact">完全匹配</option>
-                  <option value="regex">正则匹配</option>
-                </select>
-                <input v-model="newWl.pattern" placeholder="匹配内容（命令或路径）" />
-                <input v-model="newWl.note" placeholder="备注（可选）" />
+                <div class="field">
+                  <label for="set-ctx">上下文窗口（tokens）</label>
+                  <div class="input-wrap">
+                    <Icon name="message-circle" :size="15" />
+                    <input id="set-ctx" v-model.number="model.context_window" type="number" min="4096" step="1024" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="set-max">最大输出（tokens）</label>
+                  <div class="input-wrap">
+                    <Icon name="corner-down-left" :size="15" />
+                    <input id="set-max" v-model.number="model.max_tokens" type="number" min="256" step="256" />
+                  </div>
+                </div>
               </div>
-              <button class="btn small" type="button" @click="addWl">＋ 添加白名单</button>
             </div>
 
-            <div class="btn-row">
-              <button class="btn primary" :disabled="busy !== ''" @click="saveRules">保存规则</button>
-              <button class="btn" :disabled="busy !== ''" @click="loadRules">重新加载</button>
+            <div class="panel-actions">
+              <button class="btn" type="button" :disabled="busy !== ''" @click="saveModel">
+                <Icon name="check" :size="16" /> 保存
+              </button>
+              <button class="btn primary" type="button" :disabled="busy !== ''" @click="saveAndTest">
+                <Icon :name="busy === 'test' ? 'loader' : 'zap'" :size="16" :spin="busy === 'test'" />
+                {{ busy === "test" ? "测试中…" : "保存并测试" }}
+              </button>
             </div>
-            <p v-if="rulesMsg" class="msg" :class="rulesMsg.ok ? 'ok' : 'err'">{{ rulesMsg.text }}</p>
-          </template>
-          <p v-else class="hint">正在加载规则…</p>
-        </details>
+            <div v-if="modelMsg" class="notice" :class="modelMsg.ok ? 'ok' : 'err'">
+              <Icon :name="modelMsg.ok ? 'check' : 'alert-triangle'" :size="15" />
+              <span>{{ modelMsg.text }}</span>
+            </div>
+          </section>
+
+          <!-- ============ 运行环境 ============ -->
+          <section v-show="activeTab === 'runtime'" class="panel-section">
+            <div class="panel-head">
+              <h3>工作目录与资源限额</h3>
+              <p>Ling 以宿主机 root 运行；工作目录同时作为 chown 允许根目录，防止属主归一误伤系统路径。</p>
+            </div>
+
+            <div class="status-banner" :class="payload.cgroup.ok ? 'ok' : 'warn'">
+              <span class="status-ico"><Icon :name="payload.cgroup.ok ? 'cpu' : 'alert-triangle'" :size="17" /></span>
+              <div>
+                <strong>{{ payload.cgroup.ok ? "cgroup v2 限额已生效" : "cgroup v2 限额未生效" }}</strong>
+                <small>{{ payload.cgroup.message }}</small>
+              </div>
+            </div>
+            <div v-if="!payload.runtime_exists" class="notice err">
+              <Icon name="alert-triangle" :size="15" />
+              <span>未找到 Ling 运行时，请检查安装包是否完整（runtime/lingcode/）。</span>
+            </div>
+
+            <div class="form-card">
+              <div class="field">
+                <label for="set-ws">工作目录（同时作为 chown 允许根目录）</label>
+                <div class="input-wrap">
+                  <Icon name="folder" :size="15" />
+                  <input id="set-ws" v-model="env.workspace_root" type="text" placeholder="/vol1/1000/lingcode-workspaces" autocomplete="off" spellcheck="false" />
+                </div>
+                <p class="field-hint">新建会话默认使用此目录；至少 3 层路径，且不能是系统保留目录。</p>
+              </div>
+              <div class="field">
+                <label for="set-chown">chown 目标账号（每轮结束后把 root 新建文件归一到此属主）</label>
+                <div class="input-wrap">
+                  <Icon name="user" :size="15" />
+                  <input id="set-chown" v-model="env.chown_target" type="text" placeholder="cczhao12:Users" autocomplete="off" spellcheck="false" />
+                </div>
+              </div>
+
+              <div class="grid2">
+                <div class="field">
+                  <label for="set-mem">内存限额</label>
+                  <div class="input-wrap suffix">
+                    <Icon name="hard-drive" :size="15" />
+                    <input id="set-mem" v-model.number="env.memory_gib" type="number" min="0.25" max="64" step="0.25" />
+                    <span class="suffix-text">GiB</span>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="set-cpu">CPU 限额</label>
+                  <div class="input-wrap suffix">
+                    <Icon name="cpu" :size="15" />
+                    <input id="set-cpu" v-model.number="env.cpu_cores" type="number" min="0.1" max="16" step="0.1" />
+                    <span class="suffix-text">核</span>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="set-timeout">审批超时</label>
+                  <div class="input-wrap suffix">
+                    <Icon name="clock" :size="15" />
+                    <input id="set-timeout" v-model.number="env.approval_timeout_sec" type="number" min="5" max="600" step="5" />
+                    <span class="suffix-text">秒</span>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="set-idle">空闲回收</label>
+                  <div class="input-wrap suffix">
+                    <Icon name="history" :size="15" />
+                    <input id="set-idle" v-model.number="env.idle_timeout_min" type="number" min="1" max="1440" step="1" />
+                    <span class="suffix-text">分钟</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-actions">
+              <button class="btn primary" type="button" :disabled="busy !== ''" @click="saveEnv">
+                <Icon name="check" :size="16" /> 保存运行环境
+              </button>
+            </div>
+            <div v-if="envMsg" class="notice" :class="envMsg.ok ? 'ok' : 'err'">
+              <Icon :name="envMsg.ok ? 'check' : 'alert-triangle'" :size="15" />
+              <span>{{ envMsg.text }}</span>
+            </div>
+          </section>
+
+          <!-- ============ 高级规则 ============ -->
+          <section v-show="activeTab === 'rules'" class="panel-section">
+            <div class="panel-head">
+              <h3>高级规则 <span class="inline-tag">仅自动 / 智能 / 严格模式生效</span></h3>
+              <p>默认「关闭模式」下不会读取规则、不会弹窗。切换后按规则判定：<code>ask</code> 弹审批、<code>deny</code> 直接拦截、<code>allow</code> 直接放行；白名单可跳过对应规则。</p>
+            </div>
+
+            <template v-if="rulesLoaded">
+              <div class="rules-block">
+                <div class="block-head">
+                  <h4><Icon name="shield-alert" :size="15" /> 规则</h4>
+                  <span class="count-pill">{{ rulesData.rules.length }} 条</span>
+                </div>
+
+                <div v-for="(r, idx) in rulesData.rules" :key="r.id" class="rule-card" :class="{ off: !r.enabled }">
+                  <div class="rule-main">
+                    <label class="switch" :title="r.enabled ? '已启用' : '已停用'">
+                      <input type="checkbox" v-model="r.enabled" />
+                      <span></span>
+                    </label>
+                    <div class="rule-title">
+                      <strong>{{ r.name || r.id }}</strong>
+                      <code>{{ r.id }}</code>
+                    </div>
+                    <div class="rule-controls">
+                      <select v-model="r.action" class="mini-select" :class="'act-' + r.action" aria-label="动作">
+                        <option value="ask">ask 审批</option>
+                        <option value="deny">deny 拦截</option>
+                        <option value="allow">allow 放行</option>
+                      </select>
+                      <select v-model="r.severity" class="mini-select" aria-label="级别">
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                      </select>
+                      <button class="icon-btn tiny danger" type="button" title="删除规则" @click="delRule(idx)">
+                        <Icon name="trash" :size="14" />
+                      </button>
+                    </div>
+                  </div>
+                  <div class="rule-meta">
+                    <span class="tag"><Icon name="terminal" :size="11" /> {{ (r.tools || []).join(", ") }}</span>
+                    <span class="tag"><Icon name="file-text" :size="11" /> 字段 {{ r.field }}</span>
+                    <code class="pattern" :title="r.pattern">{{ r.pattern }}</code>
+                  </div>
+                </div>
+
+                <details class="add-details">
+                  <summary><Icon name="plus" :size="14" /> 添加自定义规则</summary>
+                  <div class="add-grid">
+                    <div class="field">
+                      <label>规则 ID</label>
+                      <input v-model="newRule.id" placeholder="留空自动生成" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div class="field">
+                      <label>名称</label>
+                      <input v-model="newRule.name" placeholder="如：禁止修改 Nginx 配置" autocomplete="off" />
+                    </div>
+                    <div class="field">
+                      <label>适用工具（逗号分隔）</label>
+                      <input v-model="newRule.tools" placeholder="bash, write, edit, *" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div class="field">
+                      <label>匹配字段</label>
+                      <select v-model="newRule.field">
+                        <option value="command">command（bash 命令）</option>
+                        <option value="path">path（文件路径）</option>
+                        <option value="content">content（写入内容）</option>
+                        <option value="any">any（全部参数）</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label>命中动作</label>
+                      <select v-model="newRule.action">
+                        <option value="ask">ask：弹审批</option>
+                        <option value="deny">deny：直接拦截</option>
+                        <option value="allow">allow：直接放行</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label>风险级别</label>
+                      <select v-model="newRule.severity">
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                      </select>
+                    </div>
+                    <div class="field span2">
+                      <label>匹配正则（不区分大小写）</label>
+                      <input v-model="newRule.pattern" placeholder="例如 rm\s+-rf" autocomplete="off" spellcheck="false" />
+                    </div>
+                  </div>
+                  <button class="btn small" type="button" @click="addRule"><Icon name="plus" :size="14" /> 添加到列表</button>
+                </details>
+              </div>
+
+              <div class="rules-block">
+                <div class="block-head">
+                  <h4><Icon name="shield-check" :size="15" /> 白名单</h4>
+                  <span class="count-pill">{{ rulesData.whitelist.length }} 条</span>
+                </div>
+                <div v-if="rulesData.whitelist.length === 0" class="empty-inline">
+                  <Icon name="shield-check" :size="16" />
+                  <span>暂无白名单。审批卡片可一键加入白名单，或在下方手动添加。</span>
+                </div>
+                <div v-for="(w, idx) in rulesData.whitelist" :key="w.id" class="wl-card">
+                  <span class="tag accent"><Icon name="shield-check" :size="11" /> {{ w.rule_id || "*" }}</span>
+                  <span class="tag">{{ w.kind === "regex" ? "正则" : "完全匹配" }}</span>
+                  <code class="pattern">{{ w.pattern }}</code>
+                  <span v-if="w.note" class="wl-note">{{ w.note }}</span>
+                  <button class="icon-btn tiny danger push-right" type="button" title="删除白名单" @click="delWl(idx)">
+                    <Icon name="trash" :size="14" />
+                  </button>
+                </div>
+                <details class="add-details">
+                  <summary><Icon name="plus" :size="14" /> 添加白名单</summary>
+                  <div class="add-grid">
+                    <div class="field">
+                      <label>对应规则</label>
+                      <select v-model="newWl.rule_id">
+                        <option value="*">全部规则（*）</option>
+                        <option v-for="r in rulesData.rules" :key="r.id" :value="r.id">{{ r.name || r.id }}（{{ r.id }}）</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label>匹配方式</label>
+                      <select v-model="newWl.kind">
+                        <option value="exact">完全匹配</option>
+                        <option value="regex">正则匹配</option>
+                      </select>
+                    </div>
+                    <div class="field span2">
+                      <label>匹配内容（命令或路径）</label>
+                      <input v-model="newWl.pattern" placeholder="例如 echo hello" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div class="field span2">
+                      <label>备注（可选）</label>
+                      <input v-model="newWl.note" placeholder="说明为什么放行" autocomplete="off" />
+                    </div>
+                  </div>
+                  <button class="btn small" type="button" @click="addWl"><Icon name="plus" :size="14" /> 添加到列表</button>
+                </details>
+              </div>
+
+              <div class="panel-actions">
+                <button class="btn primary" type="button" :disabled="busy !== ''" @click="saveRules">
+                  <Icon name="check" :size="16" /> 保存规则
+                </button>
+                <button class="btn" type="button" :disabled="busy !== ''" @click="loadRules">
+                  <Icon name="refresh" :size="15" /> 重新加载
+                </button>
+              </div>
+              <div v-if="rulesMsg" class="notice" :class="rulesMsg.ok ? 'ok' : 'err'">
+                <Icon :name="rulesMsg.ok ? 'check' : 'alert-triangle'" :size="15" />
+                <span>{{ rulesMsg.text }}</span>
+              </div>
+            </template>
+            <div v-else class="empty-inline">
+              <span class="spinner"></span>
+              <span>正在加载规则…</span>
+            </div>
+          </section>
+        </div>
       </div>
-    </aside>
+    </div>
   </div>
 </template>

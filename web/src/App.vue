@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { api, wsUrl } from "./api";
 import { copyText, renderMarkdown } from "./markdown";
+import Icon from "./components/Icon.vue";
 import SettingsDrawer from "./components/SettingsDrawer.vue";
 import ToolCardView from "./components/ToolCard.vue";
 import type {
@@ -21,7 +22,42 @@ const MODE_LABELS: Record<PermissionMode, string> = {
   strict: "严格（每次工具调用都审批）",
 };
 
-// ---------- core state ----------
+const MODE_SHORT: Record<PermissionMode, string> = {
+  off: "关闭模式",
+  auto: "自动",
+  smart: "智能",
+  strict: "严格",
+};
+
+const MODE_ICON: Record<PermissionMode, string> = {
+  off: "shield-off",
+  auto: "zap",
+  smart: "sparkles",
+  strict: "lock",
+};
+
+const SUGGESTIONS = [
+  {
+    icon: "terminal",
+    title: "查看当前环境",
+    desc: "执行 uname -a && df -h，简要汇报 NAS 基本环境",
+    text: "请执行 uname -a && df -h，然后用中文简要汇报当前 NAS 的系统与磁盘情况。",
+  },
+  {
+    icon: "folder",
+    title: "浏览工作目录",
+    desc: "看看当前工作目录里有什么，并说明各自用途",
+    text: "请查看当前工作目录里有哪些文件，并简要说明每个文件的用途。",
+  },
+  {
+    icon: "file-text",
+    title: "读写文件示例",
+    desc: "新建 hello.txt 写入当前时间，再读出来确认",
+    text: "请在当前工作目录新建 hello.txt，写入当前日期时间，然后读出来确认内容。",
+  },
+];
+
+// ---------- core state (unchanged data flow) ----------
 const me = ref<any>(null);
 const configPayload = ref<ConfigPayload | null>(null);
 const settingsOpen = ref(false);
@@ -45,6 +81,7 @@ const lastHeartbeat = ref(0);
 const atBottom = ref(true);
 const scrollEl = ref<HTMLElement | null>(null);
 const inputEl = ref<HTMLTextAreaElement | null>(null);
+const sidebarOpen = ref(false);
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -56,8 +93,8 @@ let clockTimer: number | null = null;
 let closingIntentionally = false;
 
 const currentModel = computed(() => configPayload.value?.config.model || "未配置模型");
-const pendingApprovals = computed(() => approvals.value.filter((a) => a.status === "pending"));
 const isActive = computed(() => running.value || busy.value);
+const showScrollBtn = computed(() => !atBottom.value && messages.value.length > 0);
 const connLabel = computed(() => {
   if (connState.value === "connected") return "已连接";
   if (connState.value === "connecting") return "连接中";
@@ -86,6 +123,8 @@ const activeElapsed = computed(() => {
   if (s < 60) return `${s}s`;
   return `${Math.floor(s / 60)}m${s % 60}s`;
 });
+
+const isEmptyView = computed(() => messages.value.length === 0 && floatingCards.value.length === 0);
 
 // ---------- toasts ----------
 function toast(text: string, type: "info" | "error" | "ok" = "info") {
@@ -196,7 +235,7 @@ function rebuildToolCardsFromMessages() {
       if (!id) continue;
       let card = toolCards[id];
       if (!card) {
-        card = {
+        card = toolCards[id] = {
           toolCallId: id,
           toolName: String(m.toolName || "工具"),
           args: {},
@@ -207,7 +246,6 @@ function rebuildToolCardsFromMessages() {
           isError: false,
           startedAt: 0,
         };
-        toolCards[id] = card;
       }
       card.output = extractText({ content: m.content });
       card.status = m.isError ? "error" : "done";
@@ -225,6 +263,12 @@ function maybeScroll(force = false) {
   });
 }
 
+function scrollToBottom() {
+  atBottom.value = true;
+  const el = scrollEl.value;
+  if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+}
+
 function onScroll() {
   const el = scrollEl.value;
   if (!el) return;
@@ -237,6 +281,17 @@ function formatClock(ts?: number): string {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
+}
+
+function relativeTime(ts?: number): string {
+  if (!ts) return "";
+  const diff = Math.max(0, nowMs.value - ts);
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 function cardFor(id: string): ToolCard {
@@ -252,6 +307,17 @@ function cardFor(id: string): ToolCard {
     isError: false,
     startedAt: 0,
   };
+}
+
+function applySuggestion(text: string) {
+  input.value = text;
+  nextTick(() => {
+    const el = inputEl.value;
+    if (el) {
+      el.focus();
+      autoGrow();
+    }
+  });
 }
 
 // ---------- data loading ----------
@@ -325,6 +391,7 @@ function closeWs() {
 
 function switchSession(id: string) {
   if (!id) return;
+  sidebarOpen.value = false;
   closeWs();
   resetViewState();
   currentSessionId.value = id;
@@ -375,7 +442,7 @@ function connectWs() {
     }
   };
   sock.onerror = () => {
-    // onclose will handle reconnection.
+    // onclose handles reconnection
   };
 }
 
@@ -822,7 +889,7 @@ function approvalPercent(a: ApprovalItem): number {
 function approvalStatusText(a: ApprovalItem): string {
   switch (a.status) {
     case "allowed":
-      return "已允许";
+      return "已允许执行";
     case "rejected":
       return "已拒绝";
     case "timeout":
@@ -839,6 +906,7 @@ function approvalStatusText(a: ApprovalItem): string {
 }
 
 function openSettings() {
+  sidebarOpen.value = false;
   settingsOpen.value = true;
   loadConfig();
 }
@@ -883,165 +951,349 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-shell">
-    <!-- top bar -->
-    <header class="topbar">
-      <div class="topbar-row">
+  <div class="app-shell" :class="{ 'sidebar-open': sidebarOpen }">
+    <!-- ============ 侧栏：会话导航 ============ -->
+    <aside class="sidebar" aria-label="会话导航">
+      <div class="side-head">
         <div class="brand">
-          <span class="brand-logo">L</span>
-          <span class="brand-name">LingCode</span>
+          <span class="brand-logo"><Icon name="sparkles" :size="18" /></span>
+          <span class="brand-text">
+            <strong>LingCode</strong>
+            <small>fnOS 编程助手</small>
+          </span>
         </div>
-        <div class="session-controls">
-          <select
-            class="session-select"
-            :value="currentSessionId"
-            title="切换会话"
-            @change="switchSession(($event.target as HTMLSelectElement).value)"
+        <button class="icon-btn mobile-only" type="button" title="收起侧栏" @click="sidebarOpen = false">
+          <Icon name="x" :size="18" />
+        </button>
+      </div>
+
+      <button class="new-chat-btn" type="button" @click="createNewSession">
+        <Icon name="square-pen" :size="16" />
+        <span>新建会话</span>
+        <span class="new-chat-plus"><Icon name="plus" :size="14" /></span>
+      </button>
+
+      <div class="side-section">
+        <span class="side-label"><Icon name="history" :size="13" /> 会话记录</span>
+        <span class="side-count">{{ sessions.length }}</span>
+      </div>
+
+      <nav class="session-list">
+        <div
+          v-for="s in sessions"
+          :key="s.id"
+          class="session-item"
+          :class="{ active: s.id === currentSessionId }"
+        >
+          <button class="session-main" type="button" :title="s.title || '新会话'" @click="switchSession(s.id)">
+            <span class="session-ico">
+              <Icon :name="s.running ? 'loader' : 'message-square'" :size="15" :spin="!!s.running" />
+            </span>
+            <span class="session-text">
+              <span class="session-title">{{ s.title || "新会话" }}</span>
+              <span class="session-sub">
+                <template v-if="s.running">运行中 · </template>
+                {{ relativeTime(s.updated_at) }}
+              </span>
+            </span>
+          </button>
+          <button
+            v-if="s.id === currentSessionId"
+            class="session-del"
+            type="button"
+            title="删除当前会话"
+            @click.stop="deleteCurrentSession"
           >
-            <option v-for="s in sessions" :key="s.id" :value="s.id">
-              {{ s.title || "新会话" }}
-            </option>
-          </select>
-          <button class="icon-btn" title="新建会话" @click="createNewSession">＋</button>
-          <button class="icon-btn danger" title="删除当前会话" @click="deleteCurrentSession">🗑</button>
+            <Icon name="trash" :size="14" />
+          </button>
+        </div>
+        <p v-if="sessions.length === 0" class="side-empty">暂无会话，点击上方新建</p>
+      </nav>
+
+      <div class="side-foot">
+        <div class="side-status">
+          <span class="conn-pill compact" :class="connState">
+            <i class="dot"></i>{{ connLabel }}
+          </span>
+          <button class="side-model" type="button" :title="configPayload?.config.base_url" @click="openSettings">
+            <Icon name="sparkles" :size="13" />
+            <span>{{ currentModel }}</span>
+          </button>
+        </div>
+        <button class="side-user" type="button" title="打开设置" @click="openSettings">
+          <span class="avatar avatar-sm"><Icon name="user" :size="15" /></span>
+          <span class="side-user-text">
+            <strong>{{ me?.user || "admin" }}</strong>
+            <small>LingCode v{{ me?.version || "0.1.0" }} · fnOS</small>
+          </span>
+          <span class="side-gear"><Icon name="settings" :size="17" /></span>
+        </button>
+      </div>
+    </aside>
+    <div class="sidebar-scrim" @click="sidebarOpen = false"></div>
+
+    <!-- ============ 主工作区 ============ -->
+    <section class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-only" type="button" title="会话列表" @click="sidebarOpen = true">
+            <Icon name="menu" :size="19" />
+          </button>
+          <div class="title-block">
+            <h1 class="chat-title">{{ currentMeta?.title || "新会话" }}</h1>
+            <div class="chat-sub" :title="configPayload?.config.workspace_root">
+              <Icon name="folder" :size="12" />
+              <span>{{ configPayload?.config.workspace_root || "—" }}</span>
+            </div>
+          </div>
         </div>
         <div class="topbar-right">
-          <select class="mode-select" :value="permissionMode" title="权限模式" @change="changeMode">
-            <option value="off">{{ MODE_LABELS.off }}</option>
-            <option value="auto">{{ MODE_LABELS.auto }}</option>
-            <option value="smart">{{ MODE_LABELS.smart }}</option>
-            <option value="strict">{{ MODE_LABELS.strict }}</option>
-          </select>
-          <button class="icon-btn" title="设置" @click="openSettings">⚙</button>
-        </div>
-      </div>
-      <div class="topbar-row sub">
-        <span class="model-badge" :title="configPayload?.config.base_url">{{ currentModel }}</span>
-        <span class="conn" :class="connState"><i class="dot"></i>{{ connLabel }}</span>
-        <span v-if="!configPayload?.has_api_key" class="warn-badge" @click="openSettings">未配置 API Key</span>
-        <span class="spacer"></span>
-        <span v-if="isActive && activeElapsed" class="run-timer">运行中 {{ activeElapsed }}</span>
-        <button v-if="isActive" class="btn danger small" @click="stopTurn">■ 停止</button>
-      </div>
-    </header>
-
-    <!-- approval cards -->
-    <div v-if="approvals.length" class="approvals">
-      <div
-        v-for="a in approvals"
-        :key="a.id"
-        class="approval-card"
-        :class="[a.status, { expired: a.status === 'pending' && remainingMs(a) <= 0 }]"
-      >
-        <div class="approval-head">
-          <span class="approval-title">操作审批</span>
-          <span class="approval-timer" v-if="a.status === 'pending'">{{ approvalStatusText(a) }}</span>
-          <span class="approval-timer done" v-else>{{ approvalStatusText(a) }}</span>
-          <button v-if="a.status !== 'pending'" class="icon-btn small" title="关闭" @click="dismissApproval(a.id)">✕</button>
-        </div>
-        <div class="approval-rules">
-          <span class="rule-chip" v-for="r in a.rules" :key="r.id">{{ r.name }} <code>{{ r.id }}</code></span>
-        </div>
-        <div class="approval-tool">工具：<code>{{ a.tool || "未知" }}</code></div>
-        <pre class="approval-target">{{ a.target }}</pre>
-        <div v-if="a.status === 'pending'" class="approval-bar">
-          <div class="approval-bar-inner" :style="{ width: approvalPercent(a) + '%' }"></div>
-        </div>
-        <div v-if="a.status === 'pending'" class="approval-actions">
-          <button class="btn primary" :disabled="!connected" @click="respondApproval(a, true, false)">允许一次</button>
-          <button class="btn danger" :disabled="!connected" @click="respondApproval(a, false, false)">拒绝</button>
-          <button class="btn" :disabled="!connected" @click="respondApproval(a, true, true)">允许并加入白名单</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- message stream -->
-    <main ref="scrollEl" class="messages" @scroll="onScroll">
-      <div v-if="messages.length === 0 && floatingCards.length === 0" class="empty-state">
-        <div class="empty-icon">⌨</div>
-        <h2>LingCode 编程助手</h2>
-        <p>直接在对话框里描述任务。Ling 会以 root 身份在你的 NAS 工作目录中读写文件、执行命令。</p>
-        <p class="empty-sub">
-          当前权限：<strong>{{ MODE_LABELS[permissionMode] }}</strong> · 工作目录：
-          <code>{{ configPayload?.config.workspace_root || "-" }}</code>
-        </p>
-      </div>
-
-      <template v-for="m in messages" :key="m._localKey">
-        <!-- user bubble -->
-        <div v-if="m.role === 'user'" class="msg user">
-          <div class="bubble user-bubble">
-            <template v-for="(b, bi) in (Array.isArray(m.content) ? m.content : [])" :key="bi">
-              <div v-if="b.type === 'text' && b.text" class="plain-text">{{ b.text }}</div>
-            </template>
-          </div>
-          <div class="msg-time">{{ formatClock(m.timestamp) }}</div>
-        </div>
-
-        <!-- assistant bubble -->
-        <div v-else-if="m.role === 'assistant'" class="msg assistant">
-          <div class="bubble assistant-bubble">
-            <template v-for="(b, bi) in (Array.isArray(m.content) ? m.content : [])" :key="bi">
-              <details v-if="b.type === 'thinking' && b.thinking" class="thinking">
-                <summary>思考过程</summary>
-                <div class="thinking-body">{{ b.thinking }}</div>
-              </details>
-              <div v-else-if="b.type === 'text' && b.text" class="md" v-html="renderMarkdown(b.text)"></div>
-              <ToolCardView
-                v-else-if="b.type === 'toolCall' && b.id"
-                :card="cardFor(String(b.id))"
-              />
-            </template>
-            <div v-if="m._streaming && (!Array.isArray(m.content) || m.content.length === 0)" class="typing">
-              <span></span><span></span><span></span>
-            </div>
-            <div v-else-if="m._streaming" class="stream-cursor">▍</div>
-            <div v-if="m.errorMessage" class="err-line">⚠ {{ m.errorMessage }}</div>
-          </div>
-          <div class="msg-time">{{ formatClock(m.timestamp) }}</div>
-        </div>
-      </template>
-
-      <!-- live tool cards not yet attached to an assistant message -->
-      <div v-if="floatingCards.length" class="floating-tools">
-        <ToolCardView v-for="c in floatingCards" :key="c.toolCallId" :card="c" />
-      </div>
-
-      <div v-if="isActive" class="running-hint">
-        <span class="spinner"></span>
-        Ling 正在处理…<span v-if="activeElapsed"> {{ activeElapsed }}</span>
-        <span class="hint-sub">（关闭页面不会中断任务，重新打开会自动恢复）</span>
-      </div>
-    </main>
-
-    <!-- input box -->
-    <footer class="composer">
-      <div class="composer-box">
-        <textarea
-          ref="inputEl"
-          v-model="input"
-          rows="1"
-          :placeholder="isActive ? '正在运行：消息会排队（followUp），或勾选下方插话立即插入…' : '输入任务，Enter 发送，Shift+Enter 换行'"
-          @input="autoGrow"
-          @keydown="onInputKeydown"
-        ></textarea>
-        <div class="composer-actions">
-          <label v-if="isActive" class="steer-check" title="在当前工具回合结束后、下一次模型调用前插入消息">
-            <input type="checkbox" v-model="steer" />
-            插话（steer）
+          <button class="chip model-chip" type="button" :title="configPayload?.config.base_url || '模型设置'" @click="openSettings">
+            <Icon name="sparkles" :size="14" />
+            <span>{{ currentModel }}</span>
+          </button>
+          <label class="mode-control" :class="'mode-' + permissionMode" :title="'权限模式：' + MODE_LABELS[permissionMode]">
+            <Icon :name="MODE_ICON[permissionMode]" :size="15" />
+            <select :value="permissionMode" aria-label="权限模式" @change="changeMode">
+              <option v-for="(label, key) in MODE_SHORT" :key="key" :value="key">{{ label }}</option>
+            </select>
+            <Icon name="chevron-down" :size="13" class="mode-chev" />
           </label>
-          <span v-else class="composer-tip">Ling 以 root 运行于宿主机</span>
-          <button class="btn primary send-btn" :disabled="!connected || !input.trim()" @click="sendPrompt">发送</button>
+          <span class="conn-pill" :class="connState" :title="'连接状态：' + connLabel">
+            <i class="dot"></i>
+            <span class="conn-text">{{ connLabel }}</span>
+          </span>
+          <button v-if="isActive" class="btn danger small stop-btn" type="button" @click="stopTurn">
+            <Icon name="square" :size="11" /> 停止
+          </button>
+        </div>
+      </header>
+
+      <div v-if="configPayload && !configPayload.has_api_key" class="top-banner warn">
+        <Icon name="alert-triangle" :size="15" />
+        <span>尚未配置模型 API Key，无法发起对话。</span>
+        <button class="banner-link" type="button" @click="openSettings">前往设置</button>
+      </div>
+
+      <!-- 审批卡片 -->
+      <div v-if="approvals.length" class="approvals-wrap">
+        <div
+          v-for="a in approvals"
+          :key="a.id"
+          class="approval-card"
+          :class="[a.status, { expired: a.status === 'pending' && remainingMs(a) <= 0 }]"
+        >
+          <div class="approval-top">
+            <span class="approval-ico">
+              <Icon :name="a.status === 'pending' ? 'shield-alert' : a.status === 'allowed' ? 'shield-check' : 'shield'" :size="19" />
+            </span>
+            <div class="approval-heading">
+              <strong class="approval-title">操作审批</strong>
+              <span class="approval-desc">{{
+                a.status === "pending"
+                  ? "模型请求执行以下工具调用，请确认是否允许"
+                  : approvalStatusText(a)
+              }}</span>
+            </div>
+            <span v-if="a.status === 'pending'" class="approval-count">
+              <Icon name="clock" :size="13" /> {{ approvalStatusText(a) }}
+            </span>
+            <button v-else class="icon-btn tiny" type="button" title="关闭" @click="dismissApproval(a.id)">
+              <Icon name="x" :size="14" />
+            </button>
+          </div>
+
+          <div class="approval-rules">
+            <span class="rule-chip" v-for="r in a.rules" :key="r.id">
+              <Icon name="alert-triangle" :size="12" />
+              {{ r.name }}
+              <code>{{ r.id }}</code>
+            </span>
+          </div>
+
+          <div class="approval-tool-row">
+            <span class="label">工具</span>
+            <code class="tool-pill"><Icon name="terminal" :size="12" /> {{ a.tool || "未知" }}</code>
+          </div>
+
+          <div class="approval-target-wrap">
+            <div class="approval-target-label"><Icon name="terminal" :size="12" /> 调用内容</div>
+            <pre class="approval-target">{{ a.target }}</pre>
+          </div>
+
+          <div v-if="a.status === 'pending'" class="approval-bar">
+            <div class="approval-bar-inner" :style="{ width: approvalPercent(a) + '%' }"></div>
+          </div>
+
+          <div v-if="a.status === 'pending'" class="approval-actions">
+            <button class="btn primary" type="button" :disabled="!connected" @click="respondApproval(a, true, false)">
+              <Icon name="check" :size="15" /> 允许一次
+            </button>
+            <button class="btn danger-ghost" type="button" :disabled="!connected" @click="respondApproval(a, false, false)">
+              <Icon name="x" :size="15" /> 拒绝
+            </button>
+            <button class="btn ghost" type="button" :disabled="!connected" @click="respondApproval(a, true, true)">
+              <Icon name="shield-check" :size="15" /> 允许并加入白名单
+            </button>
+          </div>
         </div>
       </div>
-    </footer>
 
-    <!-- toasts -->
+      <!-- 消息流 -->
+      <main ref="scrollEl" class="messages" @scroll="onScroll">
+        <div class="messages-inner">
+          <!-- 欢迎页 -->
+          <div v-if="isEmptyView" class="welcome">
+            <div class="welcome-logo"><Icon name="sparkles" :size="28" /></div>
+            <h2>今天想做点什么？</h2>
+            <p class="welcome-sub">
+              LingCode 在您的飞牛 NAS 上以 <strong>root</strong> 运行，可直接读写文件与执行命令。当前权限：
+              <strong>{{ MODE_SHORT[permissionMode] }}</strong>
+            </p>
+            <div class="suggest-grid">
+              <button
+                v-for="s in SUGGESTIONS"
+                :key="s.title"
+                class="suggest-card"
+                type="button"
+                @click="applySuggestion(s.text)"
+              >
+                <span class="suggest-ico"><Icon :name="s.icon" :size="18" /></span>
+                <span class="suggest-text">
+                  <strong>{{ s.title }}</strong>
+                  <small>{{ s.desc }}</small>
+                </span>
+                <Icon name="chevron-right" :size="15" class="suggest-arrow" />
+              </button>
+            </div>
+            <div class="welcome-meta">
+              <span><Icon name="folder" :size="13" /> {{ configPayload?.config.workspace_root || "—" }}</span>
+              <span><Icon name="hard-drive" :size="13" /> 内存 {{ configPayload?.config.memory_gib ?? 3 }} GiB</span>
+              <span><Icon name="cpu" :size="13" /> CPU {{ configPayload?.config.cpu_cores ?? 2 }} 核</span>
+            </div>
+          </div>
+
+          <template v-for="m in messages" :key="m._localKey">
+            <!-- 用户消息 -->
+            <div v-if="m.role === 'user'" class="msg user">
+              <div class="msg-body">
+                <div class="msg-meta">
+                  <span class="msg-name">你</span>
+                  <span class="msg-time">{{ formatClock(m.timestamp) }}</span>
+                </div>
+                <div class="bubble user-bubble">
+                  <template v-for="(b, bi) in (Array.isArray(m.content) ? m.content : [])" :key="bi">
+                    <div v-if="b.type === 'text' && b.text" class="plain-text">{{ b.text }}</div>
+                  </template>
+                </div>
+              </div>
+            </div>
+
+            <!-- 助手消息 -->
+            <div v-else-if="m.role === 'assistant'" class="msg assistant">
+              <span class="avatar assistant-avatar"><Icon name="sparkles" :size="15" /></span>
+              <div class="msg-body">
+                <div class="msg-meta">
+                  <span class="msg-name">LingCode</span>
+                  <span class="msg-role-tag">{{ currentModel }}</span>
+                  <span class="msg-time">{{ formatClock(m.timestamp) }}</span>
+                </div>
+                <div class="assistant-content">
+                  <template v-for="(b, bi) in (Array.isArray(m.content) ? m.content : [])" :key="bi">
+                    <details v-if="b.type === 'thinking' && b.thinking" class="thinking">
+                      <summary>
+                        <span class="thinking-label"><Icon name="sparkles" :size="13" /> 思考过程</span>
+                        <Icon name="chevron-down" :size="14" class="chev" />
+                      </summary>
+                      <div class="thinking-body">{{ b.thinking }}</div>
+                    </details>
+                    <div v-else-if="b.type === 'text' && b.text" class="md" v-html="renderMarkdown(b.text)"></div>
+                    <ToolCardView v-else-if="b.type === 'toolCall' && b.id" :card="cardFor(String(b.id))" />
+                  </template>
+                  <div v-if="m._streaming && (!Array.isArray(m.content) || m.content.length === 0)" class="typing">
+                    <span></span><span></span><span></span>
+                  </div>
+                  <div v-else-if="m._streaming" class="stream-cursor">▍</div>
+                  <div v-if="m.errorMessage" class="err-line">
+                    <Icon name="alert-triangle" :size="15" />
+                    <span>{{ m.errorMessage }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- 尚未挂到助手消息上的实时工具卡 -->
+          <div v-if="floatingCards.length" class="floating-tools">
+            <ToolCardView v-for="c in floatingCards" :key="c.toolCallId" :card="c" />
+          </div>
+
+          <div v-if="isActive" class="running-pill">
+            <span class="spinner"></span>
+            <span>Ling 正在处理<template v-if="activeElapsed"> · {{ activeElapsed }}</template></span>
+            <span class="running-sep">|</span>
+            <span class="running-tip">关闭页面不会中断，重新打开自动恢复</span>
+          </div>
+        </div>
+      </main>
+
+      <button v-if="showScrollBtn" class="scroll-bottom-btn" type="button" title="回到底部" @click="scrollToBottom">
+        <Icon name="arrow-down" :size="18" />
+      </button>
+
+      <!-- 输入区 -->
+      <footer class="composer">
+        <div class="composer-wrap">
+          <div class="composer-box" :class="{ active: isActive }">
+            <textarea
+              ref="inputEl"
+              v-model="input"
+              rows="1"
+              :placeholder="isActive ? '正在运行：默认排队（followUp），勾选插话可立即插入当前回合…' : '给 LingCode 发送任务，Enter 发送，Shift + Enter 换行'"
+              @input="autoGrow"
+              @keydown="onInputKeydown"
+            ></textarea>
+            <div class="composer-bar">
+              <div class="composer-left">
+                <label v-if="isActive" class="steer-chip" :class="{ on: steer }" title="在当前工具回合结束后、下一次模型调用前插入消息">
+                  <input v-model="steer" type="checkbox" class="sr-only" />
+                  <Icon name="zap" :size="14" />
+                  <span>插话 steer</span>
+                </label>
+                <span v-else class="composer-hint">
+                  <kbd>Enter</kbd> 发送 <span class="dot-sep">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
+                </span>
+                <span v-if="isActive && steer" class="composer-hint subtle">插话会在下一次模型调用前插入</span>
+                <span v-else-if="isActive" class="composer-hint subtle">不勾选则排队 followUp</span>
+              </div>
+              <button
+                class="send-btn"
+                type="button"
+                :disabled="!connected || !input.trim()"
+                :title="!connected ? '连接已断开' : '发送'"
+                @click="sendPrompt"
+              >
+                <Icon name="arrow-up" :size="18" :stroke-width="2.2" />
+              </button>
+            </div>
+          </div>
+          <div class="composer-foot">
+            <span><Icon name="lock" :size="11" /> 仅管理员可用 · 经飞牛统一网关接入</span>
+            <span class="composer-foot-right"><Icon name="cpu" :size="11" /> {{ currentModel }}</span>
+          </div>
+        </div>
+      </footer>
+    </section>
+
+    <!-- 提示气泡 -->
     <div class="toasts">
-      <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type">{{ t.text }}</div>
+      <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type">
+        <Icon :name="t.type === 'ok' ? 'check' : t.type === 'error' ? 'alert-triangle' : 'info'" :size="15" />
+        <span>{{ t.text }}</span>
+      </div>
     </div>
 
-    <!-- settings drawer -->
+    <!-- 设置弹窗 -->
     <SettingsDrawer
       v-if="settingsOpen && configPayload"
       :payload="configPayload"
