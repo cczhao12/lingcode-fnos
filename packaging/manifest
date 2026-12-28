@@ -1,0 +1,16 @@
+appname               = lingcode-fnos
+version               = 0.1.0
+display_name          = LingCode 编程助手
+desc                  = <h3>LingCode 编程助手</h3><p>把 Ling-Harness 终端编码 Agent（lingcode）封装为飞牛原生应用：桌面点图标进入轻量网页聊天，后端与 Ling 均以 root 身份在宿主机读写文件、执行命令。</p><p><b>核心特性：</b><br/>★ 飞牛统一网关（Unix Socket）接入，仅 fnOS 管理员可用<br/>★ 默认「关闭模式」零弹窗零拦截，可随时切换自动 / 智能 / 严格审批<br/>★ 极简规则与白名单，审批卡片支持一键加入白名单<br/>★ 流式回复、工具调用折叠卡、关闭页面任务不中断、重连自动恢复历史<br/>★ cgroup v2 内存 / CPU 限额，回合结束自动归一文件属主，工具调用全程审计<br/>★ OpenAI 兼容自定义模型端点，可在设置中「保存并测试」</p>
+platform              = x86
+source                = thirdparty
+maintainer            = 楠哥
+maintainer_url        = https://github.com/cczhao12/lingcode-fnos
+distributor           = 楠哥
+distributor_url       = https://github.com/cczhao12/lingcode-fnos
+os_min_version        = 1.2.1200
+ctl_stop              = true
+checkport             = false
+desktop_uidir         = ui
+desktop_applaunchname = lingcode-fnos.Application
+changelog             = 0.1.0:首个测试版本：Rust 后端 + Vue3 前端 + permission-gate 扩展；飞牛统一网关 Unix Socket；默认关闭模式；四档权限切换与审批桥；会话续跑与历史恢复；cgroup v2 限额；chown 属主归一；审计日志。

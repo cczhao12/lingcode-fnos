@@ -1,0 +1,21 @@
+#!/bin/bash
+### 卸载后：清理残留进程与 socket；卸载向导选择删除数据时清空应用数据目录（含 API Key、会话、规则、日志）
+log() { [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "$1" >> "${TRIM_TEMP_LOGFILE}" 2>/dev/null; }
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+DEST="${TRIM_APPDEST:-$(cd "${SCRIPT_DIR}/.." && pwd)/target}"
+pkill -TERM -f "${DEST}/runtime/lingcode/lingcode --mode rpc" 2>/dev/null || true
+pkill -TERM -f "${DEST}/bin/lingcode-fnos-server" 2>/dev/null || true
+sleep 0.5
+pkill -KILL -f "${DEST}/runtime/lingcode/lingcode --mode rpc" 2>/dev/null || true
+pkill -KILL -f "${DEST}/bin/lingcode-fnos-server" 2>/dev/null || true
+rm -f "${DEST}/app.sock" 2>/dev/null || true
+
+[ "${wizard_delete_data:-}" = "delete" ] || exit 0
+case "${TRIM_PKGVAR:-}" in
+    /vol*/@appdata/*) ;;
+    *) log "数据目录路径异常，未删除：${TRIM_PKGVAR:-}"; exit 0 ;;
+esac
+[ -d "${TRIM_PKGVAR}" ] && [ ! -L "${TRIM_PKGVAR}" ] || exit 0
+find "${TRIM_PKGVAR}" -xdev -mindepth 1 -delete 2>/dev/null || true
+rmdir "${TRIM_PKGVAR}" 2>/dev/null || log "数据目录未完全删除：${TRIM_PKGVAR}"
+exit 0

@@ -1,0 +1,7 @@
+#!/bin/bash
+### 升级前：停止旧进程（数据目录 var 保持不变，配置、Key、会话与规则保留）
+DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -x "${DIR}/main" ]; then
+    "${DIR}/main" stop >> "${TRIM_PKGVAR}/info.log" 2>&1 || true
+fi
+exit 0

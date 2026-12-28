@@ -1,0 +1,142 @@
+#!/bin/bash
+# LingCode 编程助手 (lingcode-fnos) —— fnOS 生命周期脚本：start | stop | status
+# 服务通过飞牛统一网关暴露：后端只监听 ${TRIM_APPDEST}/app.sock，网关转发 /app/lingcode-fnos/*
+# status：运行中退出码 0，未运行退出码 3。
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export LANG="${LANG:-C.UTF-8}"
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+APP_ROOT=$(cd "${SCRIPT_DIR}/.." && pwd)
+DEST="${TRIM_APPDEST:-${APP_ROOT}/target}"
+VAR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+BIN="${DEST}/bin/lingcode-fnos-server"
+RUNTIME_DIR="${DEST}/runtime"
+SOCKET="${DEST}/app.sock"
+PID_FILE="${VAR}/app.pid"
+LOG_FILE="${VAR}/logs/app.log"
+INFO_LOG="${VAR}/info.log"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${INFO_LOG}" 2>/dev/null || true
+}
+
+fail() {
+    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "$1" >> "${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    log_msg "ERROR: $1"
+    echo "$1" >&2
+    exit 1
+}
+
+is_running() {
+    [ -f "${PID_FILE}" ] || return 1
+    local pid
+    pid=$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')
+    [ -n "${pid}" ] || return 1
+    kill -0 "${pid}" 2>/dev/null || return 1
+    if [ -r "/proc/${pid}/cmdline" ]; then
+        tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q "lingcode-fnos-server" || return 1
+    fi
+    return 0
+}
+
+cleanup_leftovers() {
+    # 兜底清掉本应用目录下的 Ling 子进程（后端异常退出时可能残留 root 孤儿）
+    pkill -TERM -f "${RUNTIME_DIR}/lingcode/lingcode --mode rpc" 2>/dev/null || true
+    sleep 0.5
+    pkill -KILL -f "${RUNTIME_DIR}/lingcode/lingcode --mode rpc" 2>/dev/null || true
+}
+
+start_process() {
+    if is_running; then
+        return 0
+    fi
+    [ -x "${BIN}" ] || fail "找不到程序文件：${BIN}，请重新安装本应用。"
+    [ -d "${RUNTIME_DIR}/lingcode" ] || fail "Ling 运行时缺失：${RUNTIME_DIR}/lingcode，请重新安装本应用。"
+    [ "$(id -u)" = "0" ] || fail "配置错误：本应用需要以 root 运行（检查 config/privilege 的 run-as）。"
+
+    mkdir -p "${VAR}/logs" "${VAR}/secrets" "${VAR}/sessions" "${VAR}/ling-home" "${VAR}/ling-agent" "${VAR}/tmp" 2>/dev/null || true
+    chmod 700 "${VAR}/secrets" 2>/dev/null || true
+    [ -f "${VAR}/secrets/api_key" ] && chmod 600 "${VAR}/secrets/api_key" 2>/dev/null || true
+
+    # 清理异常残留（pid 失效但进程还在 / 旧 socket）
+    cleanup_leftovers
+    rm -f "${SOCKET}" "${PID_FILE}"
+
+    # 日志超过 10MiB 时轮转
+    if [ -f "${LOG_FILE}" ] && [ "$(stat -c %s "${LOG_FILE}" 2>/dev/null || echo 0)" -gt 10485760 ]; then
+        mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || true
+    fi
+
+    log_msg "starting ${BIN} (dest=${DEST}, var=${VAR})"
+    TRIM_APPDEST="${DEST}" TRIM_PKGVAR="${VAR}" TRIM_APPNAME="lingcode-fnos" \
+        nohup "${BIN}" --dest "${DEST}" --var "${VAR}" --socket "${SOCKET}" --base-path "/app/lingcode-fnos" \
+        >> "${LOG_FILE}" 2>&1 < /dev/null &
+    local pid=$!
+    printf "%s" "${pid}" > "${PID_FILE}"
+
+    local i=0
+    while [ ${i} -lt 20 ]; do
+        if [ -S "${SOCKET}" ] && is_running; then
+            log_msg "started pid=${pid}, socket ready"
+            return 0
+        fi
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            rm -f "${PID_FILE}"
+            local tailmsg
+            tailmsg=$(tail -n 3 "${LOG_FILE}" 2>/dev/null | tr '\n' ' ')
+            fail "后端启动后立即退出：${tailmsg}"
+        fi
+        sleep 0.5
+        i=$((i + 1))
+    done
+    local tailmsg
+    tailmsg=$(tail -n 3 "${LOG_FILE}" 2>/dev/null | tr '\n' ' ')
+    fail "等待 app.sock 就绪超时（10 秒）：${tailmsg}"
+}
+
+stop_process() {
+    if [ -f "${PID_FILE}" ]; then
+        local pid
+        pid=$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')
+        if [ -n "${pid}" ] && is_running; then
+            log_msg "stopping pid=${pid}"
+            kill -TERM "${pid}" 2>/dev/null || true
+            local i=0
+            while kill -0 "${pid}" 2>/dev/null && [ ${i} -lt 20 ]; do
+                sleep 0.5
+                i=$((i + 1))
+            done
+            if kill -0 "${pid}" 2>/dev/null; then
+                log_msg "pid=${pid} did not exit in 10s, sending SIGKILL"
+                kill -KILL "${pid}" 2>/dev/null || true
+                sleep 0.5
+            fi
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    # 兜底：确保本应用的 Ling 子进程全部结束，不留 root 孤儿
+    cleanup_leftovers
+    rm -f "${SOCKET}" 2>/dev/null || true
+    log_msg "stopped"
+    return 0
+}
+
+case "$1" in
+    start)
+        start_process
+        ;;
+    stop)
+        stop_process
+        ;;
+    status)
+        if is_running; then
+            exit 0
+        else
+            exit 3
+        fi
+        ;;
+    *)
+        exit 1
+        ;;
+esac

@@ -1,0 +1,26 @@
+[package]
+name = "lingcode-fnos-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "fnOS native backend that wraps Ling-Harness (lingcode) RPC into a lightweight web chat app"
+
+[[bin]]
+name = "lingcode-fnos-server"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "sync", "time", "signal", "fs", "net"] }
+axum = { version = "0.8", features = ["ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

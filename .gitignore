@@ -1,0 +1,33 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Frontend
+web/node_modules/
+web/dist/
+www/
+
+# Local runtime / secrets / staging
+/var/
+/dist/
+*.fpk
+*.tgz
+.env
+.env.*
+secrets/
+api_key
+*.key
+*.pem
+developer.crt
+developer.key
+
+# Build staging
+/build/
+/packaging/stage/
+/tools/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
