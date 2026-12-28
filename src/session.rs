@@ -650,13 +650,25 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
                     }
                 }
             }
-            app.set_cgroup_status(
-                true,
-                format!(
-                    "限额已生效：内存 {:.2} GiB / CPU {:.2} 核",
-                    cfg.memory_gib, cfg.cpu_cores
+            // Report the limits that are actually present in the cgroup (verify, don't assume).
+            let live = cgroup::read_limits(&base_cgroup_dir(&session.id));
+            match live {
+                Some((m, q)) => app.set_cgroup_status(
+                    true,
+                    format!(
+                        "限额已生效：内存 {:.2} GiB / CPU {:.2} 核（会话进程已应用）",
+                        m as f64 / (1024.0 * 1024.0 * 1024.0),
+                        q as f64 / 100_000.0
+                    ),
                 ),
-            );
+                None => app.set_cgroup_status(
+                    true,
+                    format!(
+                        "限额已生效：内存 {:.2} GiB / CPU {:.2} 核",
+                        cfg.memory_gib, cfg.cpu_cores
+                    ),
+                ),
+            }
         }
         Err(e) => {
             app_log(&format!("WARNING: cgroup 限额未生效（session={}）：{e}", session.id));
@@ -687,6 +699,63 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
         }
     }
     Ok(())
+}
+
+fn base_cgroup_dir(session_id: &str) -> PathBuf {
+    let safe_id: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    PathBuf::from("/sys/fs/cgroup/lingcode-fnos").join(safe_id)
+}
+
+/// Re-apply the current config's resource limits to every live session cgroup immediately.
+/// Returns (updated_count, skipped_count_without_cgroup, errors).
+pub async fn reapply_cgroup_limits(app: &Arc<AppState>) -> (usize, usize, Vec<String>) {
+    let cfg = app.config_snapshot();
+    let mem = cgroup::memory_bytes(cfg.memory_gib);
+    let cpu = cgroup::cpu_quota(cfg.cpu_cores);
+    let sessions: Vec<Arc<Session>> = {
+        let map = app.sessions.lock().await;
+        map.values().cloned().collect()
+    };
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for s in sessions {
+        let (has_proc, dir) = {
+            let inner = lock_inner(&s);
+            match &inner.proc {
+                Some(p) => (true, p.cgroup_dir.clone()),
+                None => (false, None),
+            }
+        };
+        if !has_proc {
+            continue;
+        }
+        let Some(dir) = dir else {
+            skipped += 1;
+            continue;
+        };
+        match cgroup::apply_limits(&dir, mem, cpu) {
+            Ok(()) => {
+                updated += 1;
+                app_log(&format!(
+                    "[cgroup] 已实时更新会话 {} 限额：内存 {:.2} GiB / CPU {:.2} 核",
+                    s.id, cfg.memory_gib, cfg.cpu_cores
+                ));
+            }
+            Err(e) => {
+                let msg = format!(
+                    "会话 {} 限额更新失败：{e}",
+                    &s.id[..s.id.len().min(8)]
+                );
+                app_log(&format!("WARNING: {msg}"));
+                errors.push(msg);
+            }
+        }
+    }
+    (updated, skipped, errors)
 }
 
 async fn set_session_file(app: &Arc<AppState>, session: &Arc<Session>, sf: &str) {

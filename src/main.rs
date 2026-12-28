@@ -320,11 +320,20 @@ async fn main() {
     }
 
     // cgroup v2 availability probe (advisory only; never blocks startup).
-    match cgroup::probe_cgroup() {
-        Ok(()) => app.set_cgroup_status(true, "cgroup v2 限额可用（memory + cpu）"),
-        Err(e) => {
-            app_log(&format!("WARNING: cgroup 限额不可用：{e}"));
-            app.set_cgroup_status(false, format!("限额未生效：{e}"));
+    {
+        let sc = app.config_snapshot();
+        match cgroup::probe_cgroup() {
+            Ok(()) => app.set_cgroup_status(
+                true,
+                format!(
+                    "cgroup v2 可用（memory + cpu）；已保存限额：内存 {:.2} GiB / CPU {:.2} 核（会话启动时应用，修改后实时生效）",
+                    sc.memory_gib, sc.cpu_cores
+                ),
+            ),
+            Err(e) => {
+                app_log(&format!("WARNING: cgroup 限额不可用：{e}"));
+                app.set_cgroup_status(false, format!("限额未生效：{e}"));
+            }
         }
     }
     cgroup::cleanup_all();

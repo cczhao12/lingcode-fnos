@@ -1312,9 +1312,18 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
     let _guard = app.config_write.lock().await;
     let mut cfg = app.config_snapshot();
     let old_provider_ids = used_provider_ids(&cfg);
+    let old_providers_json = serde_json::to_value(&cfg.providers).ok();
+    let old_active_pid = cfg.active_provider_id.clone();
+    let old_active_mid = cfg.active_model_id.clone();
+    let old_memory_gib = cfg.memory_gib;
+    let old_cpu_cores = cfg.cpu_cores;
+    let mut model_or_key_touched = false;
     let mut pending_provider_keys: Vec<(String, String)> = Vec::new();
 
     // 1) Optional full flat registry replacement -> grouped into providers by base URL.
+    if upd.models.is_some() {
+        model_or_key_touched = true;
+    }
     if let Some(inputs) = upd.models {
         if inputs.is_empty() {
             return json_err(StatusCode::BAD_REQUEST, "至少需要保留一个模型");
@@ -1399,6 +1408,9 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
     }
 
     // 2) Active selection.
+    if upd.active_model_id.is_some() || upd.active_provider_id.is_some() {
+        model_or_key_touched = true;
+    }
     if let Some(mid) = upd
         .active_model_id
         .as_deref()
@@ -1446,6 +1458,18 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
         || upd.model.is_some()
         || upd.context_window.is_some()
         || upd.max_tokens.is_some();
+    if has_legacy_model_update {
+        model_or_key_touched = true;
+    }
+    if upd
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        model_or_key_touched = true;
+    }
     if has_legacy_model_update {
         if cfg.providers.is_empty() {
             let base = config::normalize_base_url(upd.base_url.as_deref().unwrap_or(""));
@@ -1645,8 +1669,20 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
             }
         }
     }
+    // Detect whether model/provider registry, active selection or keys actually changed
+    // (needs epoch bump so idle Ling processes respawn with new model wiring).
+    // Environment-only saves (memory/CPU/workspace/chown/timeouts) never restart processes.
+    if !model_or_key_touched {
+        let same_registry = old_providers_json == serde_json::to_value(&cfg.providers).ok();
+        if !same_registry
+            || old_active_pid != cfg.active_provider_id
+            || old_active_mid != cfg.active_model_id
+        {
+            model_or_key_touched = true;
+        }
+    }
     config::sync_active_mirror(&mut cfg);
-    if let Err(e) = persist_config(&app, &cfg, true) {
+    if let Err(e) = persist_config(&app, &cfg, model_or_key_touched) {
         return persist_err_response(&app, &cfg, e);
     }
     let new_provider_ids = used_provider_ids(&cfg);
@@ -1657,7 +1693,49 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
     }
     let root = cfg.workspace_root.clone();
     let _ = fs::create_dir_all(&root);
-    app_log("配置已更新（配置版本 epoch 递增，空闲会话进程将按新配置重建）");
+
+    // Resource limits changed: apply to every live session cgroup immediately instead of
+    // waiting for the next process spawn. Limits also stay stored for future sessions.
+    let limits_changed = (old_memory_gib - cfg.memory_gib).abs() > f64::EPSILON
+        || (old_cpu_cores - cfg.cpu_cores).abs() > f64::EPSILON;
+    if limits_changed {
+        let probe_ok = app.cgroup_status.lock().map(|g| g.ok).unwrap_or(false);
+        let (updated, skipped, errors) = session::reapply_cgroup_limits(&app).await;
+        if errors.is_empty() {
+            let mut msg = if updated > 0 {
+                format!(
+                    "限额已实时生效：内存 {:.2} GiB / CPU {:.2} 核（已写入运行中会话，无需重启）",
+                    cfg.memory_gib, cfg.cpu_cores
+                )
+            } else {
+                format!(
+                    "限额已保存：内存 {:.2} GiB / CPU {:.2} 核（新会话进程启动时应用）",
+                    cfg.memory_gib, cfg.cpu_cores
+                )
+            };
+            if skipped > 0 {
+                msg.push_str(&format!(
+                    "；另有 {} 个会话未启用 cgroup，将在进程重建后生效",
+                    skipped
+                ));
+            }
+            app.set_cgroup_status(probe_ok || updated > 0, msg);
+            app_log(&format!(
+                "资源限额已更新并生效：内存 {:.2} GiB / CPU {:.2} 核（实时更新 {} 个运行中会话）",
+                cfg.memory_gib, cfg.cpu_cores, updated
+            ));
+        } else {
+            app.set_cgroup_status(
+                false,
+                format!("限额已保存，但部分运行中会话更新失败：{}", errors.join("；")),
+            );
+        }
+    }
+    if model_or_key_touched {
+        app_log("配置已更新（模型/密钥相关配置变化，配置版本 epoch 递增，空闲会话进程将按新配置重建）");
+    } else {
+        app_log("运行环境配置已更新");
+    }
     Json(config_payload(&app)).into_response()
 }
 

@@ -67,8 +67,14 @@ interface PendingImage {
 }
 
 const MAX_PENDING_IMAGES = 4;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+/** Raw input guard: larger files are rejected before decoding. */
+const MAX_IMAGE_INPUT_BYTES = 30 * 1024 * 1024;
+/** Backend rejects base64 data longer than 7,000,000 chars; keep a safety margin. */
+const MAX_IMAGE_BASE64_LEN = 6_600_000;
+/** Max edge (px) when re-encoding oversized or non-standard images. */
+const MAX_IMAGE_EDGE = 2560;
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|svg|ico|tiff?)$/i;
 
 function normalizeImageMime(raw: string): string {
   const t = (raw || "").toLowerCase().trim();
@@ -80,7 +86,124 @@ function imageExt(mime: string): string {
   if (mime === "image/jpeg") return "jpg";
   if (mime === "image/webp") return "webp";
   if (mime === "image/gif") return "gif";
+  if (mime === "image/bmp") return "png";
   return "png";
+}
+
+function sniffImageMime(bytes: Uint8Array): string {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif";
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) return "image/webp";
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
+  return "";
+}
+
+function readAsDataUrl(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function splitDataUrl(dataUrl: string): { mime: string; data: string } {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) return { mime: "", data: "" };
+  const m = /^data:([^;,]+)/.exec(dataUrl.slice(0, comma));
+  return { mime: normalizeImageMime(m ? m[1] : ""), data: dataUrl.slice(comma + 1) };
+}
+
+function decodeImage(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("浏览器无法解码该图片格式，请转换为 PNG / JPEG 后重试"));
+    img.src = dataUrl;
+  });
+}
+
+function encodeCanvas(img: HTMLImageElement, mime: string, quality: number, maxEdge: number): string {
+  const w0 = img.naturalWidth || img.width;
+  const h0 = img.naturalHeight || img.height;
+  if (!w0 || !h0) return "";
+  const scale = Math.min(1, maxEdge / Math.max(w0, h0));
+  const w = Math.max(1, Math.round(w0 * scale));
+  const h = Math.max(1, Math.round(h0 * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return "";
+  if (mime === "image/jpeg") {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.drawImage(img, 0, 0, w, h);
+  return canvas.toDataURL(mime, quality);
+}
+
+interface PreparedImage {
+  dataUrl: string;
+  mimeType: string;
+  data: string;
+  compressed: boolean;
+}
+
+async function prepareImage(file: File): Promise<PreparedImage> {
+  const declared = normalizeImageMime(file.type);
+  let dataUrl = await readAsDataUrl(file);
+  let parts = splitDataUrl(dataUrl);
+  if (!parts.data) throw new Error("读取图片失败");
+  let mime = declared || (parts.mime.startsWith("image/") ? parts.mime : "");
+  if (!mime) {
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    mime = sniffImageMime(head);
+  }
+  if (!mime) {
+    if (IMAGE_EXT_RE.test(file.name || "")) mime = "image/png";
+    else throw new Error("不是图片文件");
+  }
+  if (!mime.startsWith("image/")) {
+    if (!IMAGE_EXT_RE.test(file.name || "")) throw new Error("不是图片文件");
+    mime = "image/png";
+  }
+  // Rebuild the preview URL when the FileReader MIME was empty/generic but bytes are an image.
+  if (!parts.mime.startsWith("image/")) {
+    dataUrl = `data:${mime};base64,${parts.data}`;
+    parts = { mime, data: parts.data };
+  }
+  // Fast path: already a supported web image within the size budget -> keep original bytes.
+  if (ALLOWED_IMAGE_MIMES.has(mime) && parts.data.length <= MAX_IMAGE_BASE64_LEN) {
+    return { dataUrl, mimeType: mime, data: parts.data, compressed: false };
+  }
+  // Otherwise decode in the browser and re-encode (BMP/AVIF/SVG, or > ~5MB PNG/JPEG/WebP).
+  const img = await decodeImage(dataUrl);
+  const preferPng = mime === "image/png";
+  let edge = MAX_IMAGE_EDGE;
+  for (let attempt = 0; attempt < 7; attempt++) {
+    let outUrl = "";
+    let outMime = "image/jpeg";
+    if (preferPng && attempt === 0) {
+      outUrl = encodeCanvas(img, "image/png", 1, edge);
+      outMime = "image/png";
+    }
+    if (!outUrl || splitDataUrl(outUrl).data.length > MAX_IMAGE_BASE64_LEN) {
+      outUrl = encodeCanvas(img, "image/jpeg", Math.max(0.55, 0.92 - attempt * 0.07), edge);
+      outMime = "image/jpeg";
+    }
+    const outParts = splitDataUrl(outUrl);
+    if (outParts.data && outParts.data.length <= MAX_IMAGE_BASE64_LEN) {
+      return { dataUrl: outUrl, mimeType: outMime, data: outParts.data, compressed: true };
+    }
+    edge = Math.max(320, Math.round(edge * 0.8));
+  }
+  throw new Error("图片过大，压缩后仍超过大小限制，请裁剪后再试");
 }
 
 // ---------- core state (unchanged data flow) ----------
@@ -101,6 +224,7 @@ const connState = ref<"connecting" | "connected" | "reconnecting" | "offline">("
 const input = ref("");
 const pendingImages = ref<PendingImage[]>([]);
 const imageInputEl = ref<HTMLInputElement | null>(null);
+const dragging = ref(false);
 const steer = ref(false);
 const toasts = ref<{ id: number; text: string; type: "info" | "error" | "ok" }[]>([]);
 const nowMs = ref(Date.now());
@@ -120,6 +244,7 @@ let toastSeq = 0;
 let clockTimer: number | null = null;
 let closingIntentionally = false;
 let imageSeq = 0;
+let dragDepth = 0;
 
 const providers = computed(() => configPayload.value?.providers || configPayload.value?.config.providers || []);
 const activeProviderId = computed(
@@ -403,70 +528,97 @@ function formatTokenShort(n: number): string {
 
 function clearPendingImages() {
   pendingImages.value = [];
+  dragging.value = false;
+  dragDepth = 0;
 }
 
-function addImageFiles(files: File[]) {
+function extractClipboardFiles(dt: DataTransfer | null): File[] {
+  if (!dt) return [];
+  const out: File[] = [];
+  const seen = new Set<string>();
+  const push = (f: File | null) => {
+    if (!f) return;
+    const key = `${f.name}|${f.size}|${f.lastModified}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(f);
+  };
+  for (const item of Array.from(dt.items || [])) {
+    if (item.kind === "file") push(item.getAsFile());
+  }
+  for (const f of Array.from(dt.files || [])) push(f);
+  return out;
+}
+
+function isLikelyImage(file: File): boolean {
+  const t = normalizeImageMime(file.type);
+  if (t.startsWith("image/")) return true;
+  if (t) return false;
+  // Some apps put files on the clipboard with an empty MIME type; detect by name.
+  return IMAGE_EXT_RE.test(file.name || "") || !file.name;
+}
+
+async function addImageFiles(files: File[]) {
   for (const file of files) {
     if (!file) continue;
     if (pendingImages.value.length >= MAX_PENDING_IMAGES) {
       toast(`一次最多附加 ${MAX_PENDING_IMAGES} 张图片`, "error");
       break;
     }
-    const mime = normalizeImageMime(file.type);
-    if (!ALLOWED_IMAGE_MIMES.has(mime)) {
-      toast(`不支持的图片类型：${file.type || "未知"}（支持 PNG / JPEG / WebP / GIF）`, "error");
+    const name = file.name || "粘贴图片";
+    if (!isLikelyImage(file)) {
+      toast(`只能添加图片文件：${name}`, "error");
       continue;
     }
-    if (file.size > MAX_IMAGE_BYTES) {
-      toast(`图片「${file.name || "图片"}」超过 5MB，请压缩后再粘贴`, "error");
+    if (file.size > MAX_IMAGE_INPUT_BYTES) {
+      toast(`图片「${name}」超过 ${Math.round(MAX_IMAGE_INPUT_BYTES / 1024 / 1024)}MB，无法添加`, "error");
       continue;
     }
     const seq = ++imageSeq;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || "");
-      const comma = result.indexOf(",");
-      const data = comma >= 0 ? result.slice(comma + 1) : "";
-      if (!data) {
-        toast("读取图片失败", "error");
-        return;
+    try {
+      const prepared = await prepareImage(file);
+      if (pendingImages.value.length >= MAX_PENDING_IMAGES) {
+        toast(`一次最多附加 ${MAX_PENDING_IMAGES} 张图片`, "error");
+        break;
       }
-      const baseName = file.name && file.name !== "image.png" ? file.name : `粘贴图片-${seq}.${imageExt(mime)}`;
+      const baseName = file.name && file.name !== "image.png" ? file.name : `粘贴图片-${seq}.${imageExt(prepared.mimeType)}`;
+      const finalName = prepared.compressed
+        ? baseName.replace(/\.[^.]+$/, "") + "." + imageExt(prepared.mimeType)
+        : baseName;
       pendingImages.value.push({
         id: seq,
-        name: baseName,
-        mimeType: mime,
-        data,
-        previewUrl: result,
-        size: file.size,
+        name: finalName,
+        mimeType: prepared.mimeType,
+        data: prepared.data,
+        previewUrl: prepared.dataUrl,
+        size: Math.round(prepared.data.length * 0.75),
       });
+      if (prepared.compressed) {
+        toast(`图片「${baseName}」已自动压缩为 ${prepared.mimeType.split("/")[1].toUpperCase()} 以符合大小限制`, "info");
+      }
       nextTick(() => {
         inputEl.value?.focus();
       });
-    };
-    reader.onerror = () => toast("读取图片失败", "error");
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      toast(`添加图片「${name}」失败：${err?.message || err}`, "error");
+    }
   }
 }
 
-function onPasteImages(e: ClipboardEvent) {
-  const dt = e.clipboardData;
-  if (!dt) return;
-  const files: File[] = [];
-  for (const item of Array.from(dt.items || [])) {
-    if (item.kind === "file" && normalizeImageMime(item.type).startsWith("image/")) {
-      const f = item.getAsFile();
-      if (f) files.push(f);
-    }
-  }
-  if (!files.length) {
-    for (const f of Array.from(dt.files || [])) {
-      if (normalizeImageMime(f.type).startsWith("image/")) files.push(f);
-    }
-  }
+/** Document-level paste so Ctrl+V works even when the textarea is not focused. */
+function onDocumentPaste(e: ClipboardEvent) {
+  if (settingsOpen.value || e.defaultPrevented) return;
+  const files = extractClipboardFiles(e.clipboardData);
   if (!files.length) return;
+  const images = files.filter((f) => isLikelyImage(f));
+  if (!images.length) {
+    // Clipboard carries only non-image files (e.g. copied PDF): explain instead of doing nothing.
+    toast("仅支持粘贴图片（PNG / JPEG / WebP / GIF / BMP）", "error");
+    e.preventDefault();
+    return;
+  }
   e.preventDefault();
-  addImageFiles(files);
+  addImageFiles(images);
 }
 
 function onPickImages(e: Event) {
@@ -477,6 +629,47 @@ function onPickImages(e: Event) {
 
 function triggerImagePicker() {
   imageInputEl.value?.click();
+}
+
+function hasDraggedFiles(e: DragEvent): boolean {
+  const types = e.dataTransfer?.types;
+  if (!types) return false;
+  return Array.from(types).includes("Files");
+}
+
+function onDocDragEnter(e: DragEvent) {
+  if (settingsOpen.value || !hasDraggedFiles(e)) return;
+  dragDepth += 1;
+  dragging.value = true;
+}
+
+function onDocDragOver(e: DragEvent) {
+  if (settingsOpen.value || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  if (!dragging.value) dragging.value = true;
+}
+
+function onDocDragLeave(e: DragEvent) {
+  if (!dragging.value) return;
+  if (e.relatedTarget === null) {
+    dragDepth = 0;
+    dragging.value = false;
+    return;
+  }
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dragging.value = false;
+}
+
+function onDocDrop(e: DragEvent) {
+  dragDepth = 0;
+  const wasDragging = dragging.value;
+  dragging.value = false;
+  if (settingsOpen.value || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+  const files = Array.from(e.dataTransfer?.files || []);
+  if (files.length) addImageFiles(files);
+  else if (wasDragging) toast("未检测到可添加的图片文件", "error");
 }
 
 function removePendingImage(id: number) {
@@ -1182,6 +1375,11 @@ async function onCopyClick(e: MouseEvent) {
 // ---------- lifecycle ----------
 onMounted(() => {
   document.addEventListener("click", onCopyClick);
+  document.addEventListener("paste", onDocumentPaste);
+  document.addEventListener("dragenter", onDocDragEnter);
+  document.addEventListener("dragover", onDocDragOver);
+  document.addEventListener("dragleave", onDocDragLeave);
+  document.addEventListener("drop", onDocDrop);
   clockTimer = window.setInterval(() => {
     nowMs.value = Date.now();
   }, 250);
@@ -1190,6 +1388,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener("click", onCopyClick);
+  document.removeEventListener("paste", onDocumentPaste);
+  document.removeEventListener("dragenter", onDocDragEnter);
+  document.removeEventListener("dragover", onDocDragOver);
+  document.removeEventListener("dragleave", onDocDragLeave);
+  document.removeEventListener("drop", onDocDrop);
   if (clockTimer !== null) window.clearInterval(clockTimer);
   closeWs();
 });
@@ -1559,7 +1762,10 @@ onBeforeUnmount(() => {
       <!-- 输入区 -->
       <footer class="composer">
         <div class="composer-wrap">
-          <div class="composer-box" :class="{ active: isActive }" @paste="onPasteImages">
+          <div class="composer-box" :class="{ active: isActive, dragging }">
+            <div v-if="dragging" class="composer-drop-hint">
+              <Icon name="image" :size="16" /> 松开鼠标添加图片到任务
+            </div>
             <div v-if="pendingImages.length" class="composer-attachments" aria-label="待发送图片附件">
               <div v-for="img in pendingImages" :key="img.id" class="attachment-card">
                 <img class="attachment-thumb" :src="img.previewUrl" :alt="img.name" />
@@ -1573,20 +1779,30 @@ onBeforeUnmount(() => {
               ref="inputEl"
               v-model="input"
               rows="1"
-              :placeholder="isActive ? '正在运行：默认排队（followUp），勾选插话可立即插入当前回合… 可粘贴图片' : '给 LingCode 发送任务，可直接粘贴图片，Enter 发送，Shift + Enter 换行'"
+              :placeholder="isActive ? '正在运行：默认排队（followUp），勾选插话可立即插入当前回合… 可粘贴 / 拖入图片' : '给 LingCode 发送任务，可粘贴 / 拖入 / 选择图片，Enter 发送，Shift + Enter 换行'"
               @input="autoGrow"
               @keydown="onInputKeydown"
             ></textarea>
             <div class="composer-bar">
               <div class="composer-left">
-                <button class="composer-attach-btn" type="button" title="添加图片（也可直接 Ctrl+V 粘贴）" @click="triggerImagePicker">
+                <label
+                  class="composer-attach-btn"
+                  for="composer-file-input"
+                  role="button"
+                  tabindex="0"
+                  aria-label="添加图片"
+                  title="添加图片（点击选择、Ctrl+V 粘贴或拖入）"
+                  @keydown.enter.prevent="triggerImagePicker"
+                  @keydown.space.prevent="triggerImagePicker"
+                >
                   <Icon name="image" :size="16" />
-                </button>
+                </label>
                 <input
+                  id="composer-file-input"
                   ref="imageInputEl"
                   class="sr-only"
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,image/*"
                   multiple
                   @change="onPickImages"
                 />
@@ -1597,7 +1813,7 @@ onBeforeUnmount(() => {
                 </label>
                 <span v-else class="composer-hint">
                   <kbd>Enter</kbd> 发送 <span class="dot-sep">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
-                  <span class="dot-sep">·</span> 支持粘贴图片
+                  <span class="dot-sep">·</span> 支持粘贴 / 拖入图片
                 </span>
                 <span v-if="isActive && steer" class="composer-hint subtle">插话会在下一次模型调用前插入</span>
                 <span v-else-if="isActive" class="composer-hint subtle">不勾选则排队 followUp</span>

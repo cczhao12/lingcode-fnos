@@ -424,22 +424,43 @@ async function deleteModel(providerId: string, modelId: string) {
 }
 
 async function saveEnv() {
-  busy.value = "env";
   envMsg.value = null;
+  const mem = Number(env.memory_gib);
+  const cpu = Number(env.cpu_cores);
+  const timeout = Number(env.approval_timeout_sec);
+  const idle = Number(env.idle_timeout_min);
+  if (![mem, cpu, timeout, idle].every((n) => Number.isFinite(n))) {
+    envMsg.value = { ok: false, text: "请填写有效的数字后再保存" };
+    return;
+  }
+  const prev = props.payload.config;
+  const limitsChanged =
+    Math.abs((Number(prev.memory_gib) || 0) - mem) > 1e-9 ||
+    Math.abs((Number(prev.cpu_cores) || 0) - cpu) > 1e-9;
+  busy.value = "env";
   try {
     const res = await api<ConfigPayload>("/api/config", {
       method: "PUT",
       body: {
         workspace_root: env.workspace_root.trim(),
         chown_target: env.chown_target.trim(),
-        memory_gib: Number(env.memory_gib),
-        cpu_cores: Number(env.cpu_cores),
-        approval_timeout_sec: Number(env.approval_timeout_sec),
-        idle_timeout_min: Number(env.idle_timeout_min),
+        memory_gib: mem,
+        cpu_cores: cpu,
+        approval_timeout_sec: timeout,
+        idle_timeout_min: idle,
       },
     });
     emit("saved", res);
-    envMsg.value = { ok: true, text: "运行环境配置已保存" };
+    if (limitsChanged && res.cgroup) {
+      envMsg.value = {
+        ok: !!res.cgroup.ok,
+        text: res.cgroup.ok
+          ? `已保存并同步：${res.cgroup.message}`
+          : `配置已保存，但限额未能全部生效：${res.cgroup.message}`,
+      };
+    } else {
+      envMsg.value = { ok: true, text: "运行环境配置已保存" };
+    }
   } catch (e: any) {
     envMsg.value = { ok: false, text: e?.message || String(e) };
   } finally {
@@ -972,6 +993,10 @@ onMounted(loadRules);
                   </div>
                 </div>
               </div>
+              <p class="field-hint">
+                <Icon name="info" :size="12" />
+                内存与 CPU 限额保存后会立即写入所有运行中会话的 cgroup（无需重启或等待下一条消息），同时对新会话持续生效。
+              </p>
             </div>
 
             <div class="panel-actions">

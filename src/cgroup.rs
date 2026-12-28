@@ -113,6 +113,29 @@ pub fn setup_session_cgroup(
     }
 }
 
+/// Update limits of an existing per-session cgroup in place. This takes effect immediately
+/// for every process currently inside the cgroup (Ling + tool children inherit membership),
+/// so saving new memory/CPU limits does not require restarting the session process.
+pub fn apply_limits(dir: &Path, memory_bytes: u64, cpu_quota_us: u64) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("cgroup 目录不存在：{}", dir.display()));
+    }
+    fs::write(dir.join("memory.max"), memory_bytes.to_string())
+        .map_err(|e| format!("写 memory.max 失败：{e}"))?;
+    fs::write(dir.join("cpu.max"), format!("{cpu_quota_us} 100000"))
+        .map_err(|e| format!("写 cpu.max 失败：{e}"))?;
+    Ok(())
+}
+
+/// Read back the limits currently stored in a cgroup directory (for status reporting).
+pub fn read_limits(dir: &Path) -> Option<(u64, u64)> {
+    let mem = fs::read_to_string(dir.join("memory.max")).ok()?;
+    let cpu = fs::read_to_string(dir.join("cpu.max")).ok()?;
+    let mem_bytes = mem.trim().parse::<u64>().ok()?;
+    let quota = cpu.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some((mem_bytes, quota))
+}
+
 pub fn cleanup_session_cgroup(dir: &Path) {
     if !dir.exists() {
         return;
@@ -146,4 +169,31 @@ pub fn memory_bytes(memory_gib: f64) -> u64 {
 
 pub fn cpu_quota(cpu_cores: f64) -> u64 {
     (cpu_cores * 100_000.0).round() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_units_are_exact() {
+        assert_eq!(memory_bytes(8.0), 8 * 1024 * 1024 * 1024);
+        assert_eq!(memory_bytes(3.0), 3_221_225_472);
+        assert_eq!(cpu_quota(4.0), 400_000);
+        assert_eq!(cpu_quota(2.0), 200_000);
+    }
+
+    #[test]
+    fn apply_limits_updates_existing_cgroup_files_in_place() {
+        let dir = std::env::temp_dir().join(format!("ling-cgroup-test-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("memory.max"), "3221225472").unwrap();
+        fs::write(dir.join("cpu.max"), "200000 100000").unwrap();
+        apply_limits(&dir, memory_bytes(8.0), cpu_quota(4.0)).unwrap();
+        assert_eq!(read_limits(&dir), Some((8 * 1024 * 1024 * 1024, 400_000)));
+        // Missing directory is reported instead of silently succeeding.
+        let missing = dir.join("missing");
+        assert!(apply_limits(&missing, 1, 1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

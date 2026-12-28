@@ -9,9 +9,9 @@
 - **权限四档**：`off` 关闭模式（**出厂默认**，零弹窗零拦截）/ `auto` 自动（仅规则命中审批）/ `smart` 智能 / `strict` 严格；后端不重启即可切换。
 - **审批桥**：扩展 `ctx.ui.select` → RPC `extension_ui_request` → 后端 pending 表 + WebSocket 审批卡片 + 60s 超时 fail-close；无在线前端 / 切回 `off` 立即 `cancelled:true`。
 - **会话**：流式回复、工具调用折叠卡、关闭页面任务不中断、重连 `get_messages` 重建历史、空闲回收、服务重启后 `--session <file>` 续聊。
-- **运维**：cgroup v2 内存/CPU 限额（默认 3 GiB / 2 核）、回合结束 `chown -R --from=root:root cczhao12:Users <cwd>`（带路径防呆）、`audit.log` 审计（20 MiB 轮转、自动脱敏 Key）。
+- **运维**：cgroup v2 内存/CPU 限额（默认 3 GiB / 2 核；在设置中修改后**立即写入所有运行中会话的 cgroup 并实时生效**，无需重启或等待下一条消息；新会话同样生效）、回合结束 `chown -R --from=root:root cczhao12:Users <cwd>`（带路径防呆）、`audit.log` 审计（20 MiB 轮转、自动脱敏 Key）。
 - **服务商与模型**：不内置任何预留/占位服务商预设。每个服务商统一配置**一个 API 地址 + 一个 API Key**，其下可添加多个模型（各自独立保存模型 ID、上下文窗口、最大输出）；同一模型只能对应一个链接和一个 API，重复链接或重复模型会被拒绝。切换模型后新的请求按所选模型及所属服务商配置启动/重建 Ling 子进程，并在 Ling 侧一次性注册该服务商下全部模型。旧版扁平 `models[]` / 单模型 `config.json` 与 `secrets/models/*.key`、`secrets/api_key` 自动迁移到 `providers[]` 与 `secrets/providers/<id>.key`（0600，目录 0700）。API Key 不会出现在命令行、日志、审计或前端响应中。
-- **图片附件**：任务输入框支持 `Ctrl+V` 直接粘贴剪贴板图片（或点击图片按钮选择文件），显示缩略预览，可逐张移除；发送时随任务作为 Ling prompt 的 `images` 提交并在对话中展示图片附件。限制：最多 4 张、单张 ≤ 5MB、支持 PNG / JPEG / WebP / GIF。
+- **图片附件**：任务输入框支持三种添加方式——点击图片按钮选择文件、`Ctrl+V` 粘贴剪贴板图片（焦点不在输入框也生效）、直接拖入页面；添加后显示缩略预览，可逐张移除；发送时随任务作为 Ling prompt 的 `images` 提交并在对话中展示图片附件。最多 4 张；PNG / JPEG / WebP / GIF 且约 5MB 以内直接提交；超过约 5MB 的图片或 BMP / AVIF / SVG 等格式会在浏览器自动降采样并压缩为 PNG/JPEG 后提交（原始文件上限 30MB）。非图片文件会给出明确提示。
 - **任务输入**：任务对话框支持图片附件、`Enter` 发送、`Shift+Enter` 换行、运行中 `steer` 插话或 `followUp` 排队。
 - **安全边界**：正式模式只监听 `${TRIM_APPDEST}/app.sock`（权限 0666 供网关连接）；所有请求必须带 `X-Trim-Userid` 且 `X-Trim-Isadmin: true`（仅管理员）；WebSocket 校验同源 `Origin`。
 
@@ -123,7 +123,7 @@ bash scripts/build-fpk.sh \
 ### 首次使用
 
 1. 打开桌面「LingCode 编程助手」图标 → ⚙ 设置 → 「模型」分区：先点击「添加服务商」填写服务商名称（可选）、API 地址、API Key 和首个模型；保存后在服务商下继续「添加模型」并调整上下文/最大输出。每个服务商仅维护一个链接与一个 Key，模型列表支持「设为当前 / 编辑 / 保存并测试 / 删除」。顶栏模型胶囊按服务商分组快速切换当前模型。
-2. 任务输入框直接 `Ctrl+V` 粘贴图片（或点击图片图标选择文件），缩略预览后随任务一起提交；支持最多 4 张、单张 ≤ 5MB。
+2. 任务输入框可直接 `Ctrl+V` 粘贴图片（任意焦点）、点击图片图标选择文件或拖入图片；大图（>5MB）与 BMP 等格式自动压缩/转换后添加；最多 4 张，缩略预览可逐张移除，发送后随任务提交。
 3. 默认权限为「关闭模式」；需要审批时在顶栏切到 自动 / 智能 / 严格。
 4. 高级规则在设置弹窗「高级规则」分区，仅自动/智能/严格模式生效。
 
@@ -132,7 +132,7 @@ bash scripts/build-fpk.sh \
 - 默认工作目录：`/vol1/1000/lingcode-workspaces`（首次启动自动创建并属主归一为 `cczhao12:Users`）
 - chown 目标：`cczhao12:Users`
 - 服务商/模型：**无内置占位或默认项**；升级时由旧 `config.json` 自动迁移，全新安装为空状态等待添加
-- 资源限额：内存 3 GiB、CPU 200%（`memory.max=3221225472`、`cpu.max=200000 100000`）
+- 资源限额：内存 3 GiB、CPU 200%（`memory.max=3221225472`、`cpu.max=200000 100000`）；设置中保存新的内存/CPU 限额后，后端会把新值直接写入所有运行中会话的 `memory.max` / `cpu.max` 并更新 `cgroup_status`，同时持久化到 `config.json` 供新会话使用
 - 审批超时：60 秒；空闲回收：30 分钟
 - 包内 `cmd/main` 以 `config/privilege` 的 `run-as: root` 启动；`status` 运行中退出码 0、未运行 3。
 
