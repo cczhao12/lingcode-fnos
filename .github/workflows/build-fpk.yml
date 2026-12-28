@@ -35,7 +35,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${INPUT_VERSION}" = "latest" ]; then
-            TAG="$(curl -fsSL --retry 5 --retry-all-errors https://api.github.com/repos/inclusionAI/Ling-Harness/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+            # 优先走 github.com/releases/latest 的重定向，避免共享 runner 触发 API 限流；
+            # 失败时再回退 GitHub API。
+            LOC="$(curl -fsSI --retry 5 --retry-all-errors https://github.com/inclusionAI/Ling-Harness/releases/latest | tr -d '\r' | awk 'tolower($1)=="location:"{print $2; exit}')"
+            TAG="${LOC##*/}"
+            if [ -z "${TAG}" ] || ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]'; then
+              TAG="$(curl -fsSL --retry 5 --retry-all-errors https://api.github.com/repos/inclusionAI/Ling-Harness/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+            fi
           else
             TAG="${INPUT_VERSION}"
             case "${TAG}" in v*) ;; *) TAG="v${TAG}" ;; esac
