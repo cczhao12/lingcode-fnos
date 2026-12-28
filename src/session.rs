@@ -511,11 +511,23 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
             app.extension_path.display()
         ));
     }
-    let key = app
-        .current_key()
-        .ok_or_else(|| "尚未配置 API Key，请先在「设置 → 模型」中填写并保存".to_string())?;
     let cfg = app.config_snapshot();
     let epoch = app.epoch();
+    let active = cfg
+        .active_model()
+        .cloned()
+        .ok_or_else(|| "尚未配置可用模型，请先在「设置 → 模型」中添加模型".to_string())?;
+    if let Err(e) = config::validate_model_profile(&active) {
+        return Err(format!("当前模型配置无效：{e}"));
+    }
+    // Always read the active model's own key: switching models must never reuse another
+    // profile's credentials.
+    let key = config::load_model_key(&app.var, &active.id).ok_or_else(|| {
+        format!(
+            "模型「{}」尚未配置 API Key，请先在「设置 → 模型」中填写并保存",
+            active.display_name()
+        )
+    })?;
 
     let (cwd_str, resume_file) = {
         let inner = lock_inner(session);
@@ -535,7 +547,7 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
         cmd.arg("--session-id").arg(&session.id);
     }
     cmd.arg("--provider").arg("fnos-custom");
-    cmd.arg("--model").arg(cfg.model.trim());
+    cmd.arg("--model").arg(active.model.trim());
     cmd.arg("--no-approve");
     cmd.arg("--no-extensions");
     cmd.arg("-e").arg(&app.extension_path);
@@ -565,11 +577,11 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
     cmd.env("TERM", "dumb");
     cmd.env("LING_PERMISSION_MODE_FILE", config::mode_path(&app.var));
     cmd.env("LING_PERMISSION_RULES_FILE", config::rules_path(&app.var));
-    cmd.env("LING_CUSTOM_BASE_URL", cfg.base_url.trim());
+    cmd.env("LING_CUSTOM_BASE_URL", active.base_url.trim());
     cmd.env("LING_CUSTOM_API_KEY", &key);
-    cmd.env("LING_CUSTOM_MODEL", cfg.model.trim());
-    cmd.env("LING_CUSTOM_CONTEXT_WINDOW", cfg.context_window.to_string());
-    cmd.env("LING_CUSTOM_MAX_TOKENS", cfg.max_tokens.to_string());
+    cmd.env("LING_CUSTOM_MODEL", active.model.trim());
+    cmd.env("LING_CUSTOM_CONTEXT_WINDOW", active.context_window.to_string());
+    cmd.env("LING_CUSTOM_MAX_TOKENS", active.max_tokens.to_string());
 
     let log_path = app
         .logs_dir()
@@ -608,10 +620,12 @@ pub async fn ensure_proc(app: &Arc<AppState>, session: &Arc<Session>) -> Result<
         gen
     };
     app_log(&format!(
-        "已启动 Ling 子进程（session={} pid={} resume={}）",
+        "已启动 Ling 子进程（session={} pid={} resume={} model_profile={} model={}）",
         session.id,
         pid,
-        resume.is_some()
+        resume.is_some(),
+        active.id,
+        active.model
     ));
 
     // Resource limits via cgroup v2.

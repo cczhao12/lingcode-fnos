@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "../api";
 import Icon from "./Icon.vue";
-import type { ConfigPayload, RulesFile, Rule, WhitelistEntry } from "../types";
+import type { ConfigPayload, ModelProfile, RulesFile, Rule, WhitelistEntry } from "../types";
 
 const props = defineProps<{ payload: ConfigPayload }>();
 const emit = defineEmits<{
@@ -13,14 +13,124 @@ const emit = defineEmits<{
 type TabId = "model" | "runtime" | "rules";
 const activeTab = ref<TabId>("model");
 
-const model = reactive({
-  provider_preset: props.payload.config.provider_preset || "scnet",
-  base_url: props.payload.config.base_url,
-  model: props.payload.config.model,
+// ---------------- model management ----------------
+const NEW_ID = "__new__";
+
+interface ModelFormState {
+  id: string;
+  name: string;
+  provider_preset: string;
+  base_url: string;
+  model: string;
+  api_key: string;
+  context_window: number;
+  max_tokens: number;
+}
+
+const presets = [
+  { id: "scnet", label: "SCNet", base_url: "https://api.scnet.cn/api/llm/v1", model: "SCNet-Max" },
+  { id: "antmaas", label: "蚂蚁 MaaS", base_url: "https://maas-api.antdigital.com/v1", model: "deepseek-v4.1-flash-1214" },
+  { id: "modelscope", label: "ModelScope", base_url: "https://api-inference.modelscope.cn/v1", model: "deepseek-ai/DeepSeek-V4.1-Flash-1214" },
+  { id: "custom", label: "自定义", base_url: "", model: "" },
+];
+
+function payloadModels(p: ConfigPayload): ModelProfile[] {
+  return (p.models || p.config?.models || []).filter(Boolean);
+}
+
+function presetLabel(id: string): string {
+  return presets.find((x) => x.id === id)?.label || id || "自定义";
+}
+
+function presetHost(p: (typeof presets)[number]): string {
+  if (p.id === "custom") return "任意 OpenAI 兼容端点";
+  try {
+    return new URL(p.base_url).host;
+  } catch {
+    return p.base_url;
+  }
+}
+
+const models = computed<ModelProfile[]>(() => payloadModels(props.payload));
+const activeModelId = computed(
+  () => props.payload.active_model_id || props.payload.config.active_model_id || models.value[0]?.id || ""
+);
+const selectedId = ref<string>(props.payload.active_model_id || props.payload.config.active_model_id || NEW_ID);
+if (selectedId.value !== NEW_ID && !models.value.some((m) => m.id === selectedId.value)) {
+  selectedId.value = models.value[0]?.id || NEW_ID;
+}
+const isNew = computed(() => selectedId.value === NEW_ID);
+const selectedModel = computed<ModelProfile | null>(() => models.value.find((m) => m.id === selectedId.value) || null);
+const isActiveModel = computed(() => !isNew.value && selectedId.value === activeModelId.value);
+
+const modelForm = reactive<ModelFormState>({
+  id: "",
+  name: "",
+  provider_preset: "scnet",
+  base_url: "",
+  model: "",
   api_key: "",
-  context_window: props.payload.config.context_window,
-  max_tokens: props.payload.config.max_tokens,
+  context_window: 128000,
+  max_tokens: 8192,
 });
+
+function pickInitialId(p: ConfigPayload): string {
+  const list = payloadModels(p);
+  const active = p.active_model_id || p.config?.active_model_id || "";
+  if (active && list.some((m) => m.id === active)) return active;
+  if (list.length) return list[0].id;
+  return NEW_ID;
+}
+
+function loadModelForm(m: ModelProfile | null) {
+  if (!m) {
+    // New model defaults to the active provider/endpoint so adding another model under
+    // the same provider only needs a new model ID.
+    const active = models.value.find((x) => x.id === activeModelId.value);
+    const first = presets[0];
+    Object.assign(modelForm, {
+      id: "",
+      name: "",
+      provider_preset: active?.provider_preset || first.id,
+      base_url: active?.base_url || first.base_url,
+      model: "",
+      api_key: "",
+      context_window: active?.context_window ?? 128000,
+      max_tokens: active?.max_tokens ?? 8192,
+    });
+    return;
+  }
+  Object.assign(modelForm, {
+    id: m.id,
+    name: m.name || "",
+    provider_preset: m.provider_preset || "custom",
+    base_url: m.base_url,
+    model: m.model,
+    api_key: "",
+    context_window: m.context_window,
+    max_tokens: m.max_tokens,
+  });
+}
+
+loadModelForm(selectedModel.value);
+
+function selectModel(id: string) {
+  selectedId.value = id;
+  modelMsg.value = null;
+  if (id === NEW_ID) {
+    loadModelForm(null);
+  } else {
+    loadModelForm(models.value.find((m) => m.id === id) || null);
+  }
+}
+
+function pickPreset(p: (typeof presets)[number]) {
+  modelForm.provider_preset = p.id;
+  if (p.id !== "custom") {
+    modelForm.base_url = p.base_url;
+    modelForm.model = p.model;
+  }
+}
 
 const env = reactive({
   workspace_root: props.payload.config.workspace_root,
@@ -34,65 +144,60 @@ const env = reactive({
 watch(
   () => props.payload,
   (p) => {
-    model.provider_preset = p.config.provider_preset || "scnet";
-    model.base_url = p.config.base_url;
-    model.model = p.config.model;
-    model.context_window = p.config.context_window;
-    model.max_tokens = p.config.max_tokens;
     env.workspace_root = p.config.workspace_root;
     env.chown_target = p.config.chown_target;
     env.memory_gib = p.config.memory_gib;
     env.cpu_cores = p.config.cpu_cores;
     env.approval_timeout_sec = p.config.approval_timeout_sec;
     env.idle_timeout_min = p.config.idle_timeout_min;
+    // Keep an unsaved "new model" draft, otherwise refresh the selected profile.
+    if (selectedId.value === NEW_ID) return;
+    const list = payloadModels(p);
+    if (!list.some((m) => m.id === selectedId.value)) {
+      selectedId.value = pickInitialId(p);
+    }
+    const fresh = list.find((m) => m.id === selectedId.value) || null;
+    if (fresh) loadModelForm(fresh);
   }
 );
-
-const presets = [
-  { id: "scnet", label: "SCNet", base_url: "https://api.scnet.cn/api/llm/v1", model: "SCNet-Max" },
-  { id: "antmaas", label: "蚂蚁 MaaS", base_url: "https://maas-api.antdigital.com/v1", model: "deepseek-v4.1-flash-1214" },
-  { id: "modelscope", label: "ModelScope", base_url: "https://api-inference.modelscope.cn/v1", model: "deepseek-ai/DeepSeek-V4.1-Flash-1214" },
-  { id: "custom", label: "自定义", base_url: "", model: "" },
-];
-
-function pickPreset(p: (typeof presets)[number]) {
-  model.provider_preset = p.id;
-  if (p.id !== "custom") {
-    model.base_url = p.base_url;
-    model.model = p.model;
-  }
-}
-
-function presetHost(p: (typeof presets)[number]): string {
-  if (p.id === "custom") return "任意 OpenAI 兼容端点";
-  try {
-    return new URL(p.base_url).host;
-  } catch {
-    return p.base_url;
-  }
-}
 
 const busy = ref<string>("");
 const modelMsg = ref<{ ok: boolean; text: string } | null>(null);
 const envMsg = ref<{ ok: boolean; text: string } | null>(null);
 const rulesMsg = ref<{ ok: boolean; text: string } | null>(null);
 
-async function saveModelOnly(): Promise<ConfigPayload | null> {
+async function persistModel(activate = false): Promise<{ res: ConfigPayload; id: string } | null> {
   busy.value = "model";
   modelMsg.value = null;
   try {
     const body: any = {
-      provider_preset: model.provider_preset,
-      base_url: model.base_url.trim(),
-      model: model.model.trim(),
-      context_window: Number(model.context_window),
-      max_tokens: Number(model.max_tokens),
+      name: modelForm.name.trim(),
+      provider_preset: modelForm.provider_preset,
+      base_url: modelForm.base_url.trim(),
+      model: modelForm.model.trim(),
+      context_window: Number(modelForm.context_window),
+      max_tokens: Number(modelForm.max_tokens),
     };
-    if (model.api_key.trim()) body.api_key = model.api_key.trim();
-    const res = await api<ConfigPayload>("/api/config", { method: "PUT", body });
-    model.api_key = "";
+    const key = modelForm.api_key.trim();
+    if (key) body.api_key = key;
+    const creating = isNew.value;
+    let res: ConfigPayload;
+    if (creating) {
+      res = await api<ConfigPayload>("/api/models", { method: "POST", body: { ...body, activate } });
+    } else {
+      res = await api<ConfigPayload>(`/api/models/${encodeURIComponent(selectedId.value)}`, {
+        method: "PUT",
+        body,
+      });
+    }
+    const created = (res as any).model as ModelProfile | undefined;
+    const newId = creating ? created?.id || "" : selectedId.value;
+    if (newId) selectedId.value = newId;
+    modelForm.api_key = "";
+    const fresh = payloadModels(res).find((m) => m.id === selectedId.value) || created || null;
+    if (fresh) loadModelForm(fresh);
     emit("saved", res);
-    return res;
+    return { res, id: selectedId.value };
   } catch (e: any) {
     modelMsg.value = { ok: false, text: e?.message || String(e) };
     return null;
@@ -102,24 +207,89 @@ async function saveModelOnly(): Promise<ConfigPayload | null> {
 }
 
 async function saveModel() {
-  const res = await saveModelOnly();
-  if (res) modelMsg.value = { ok: true, text: "模型配置已保存" };
+  const creating = isNew.value;
+  const r = await persistModel(false);
+  if (r) {
+    modelMsg.value = {
+      ok: true,
+      text: creating ? "模型已添加，可在左侧列表中将其设为当前模型" : "模型配置已保存",
+    };
+  }
+}
+
+async function saveNewAndActivate() {
+  const r = await persistModel(true);
+  if (r) modelMsg.value = { ok: true, text: "模型已添加并设为当前模型" };
 }
 
 async function saveAndTest() {
-  const res = await saveModelOnly();
-  if (!res) return;
+  const r = await persistModel(false);
+  if (!r) return;
   busy.value = "test";
-  modelMsg.value = { ok: true, text: "已保存，正在测试模型连接（最长 75 秒）…" };
+  modelMsg.value = { ok: true, text: "已保存，正在测试该模型连接（最长 75 秒）…" };
   try {
-    const r = await api<any>("/api/config/test", { method: "POST", body: {} });
-    if (r.ok) {
-      modelMsg.value = { ok: true, text: `连接成功（${r.elapsed_ms} ms）：${r.reply}` };
+    const t = await api<any>("/api/config/test", { method: "POST", body: { profile_id: r.id } });
+    if (t.ok) {
+      modelMsg.value = { ok: true, text: `连接成功（${t.elapsed_ms} ms）：${t.reply}` };
     } else {
-      modelMsg.value = { ok: false, text: `测试失败：${r.error}` };
+      modelMsg.value = { ok: false, text: `测试失败：${t.error}` };
     }
   } catch (e: any) {
     modelMsg.value = { ok: false, text: `测试失败：${e?.message || String(e)}` };
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function activateModel(id: string) {
+  if (!id || id === NEW_ID) return;
+  if (id === activeModelId.value) return;
+  busy.value = "activate";
+  modelMsg.value = null;
+  try {
+    const res = await api<ConfigPayload>(`/api/models/${encodeURIComponent(id)}/activate`, {
+      method: "POST",
+    });
+    emit("saved", res);
+    const m = payloadModels(res).find((x) => x.id === id);
+    if (selectedId.value === id) {
+      const fresh = payloadModels(res).find((x) => x.id === id) || null;
+      if (fresh) loadModelForm(fresh);
+    }
+    modelMsg.value = {
+      ok: true,
+      text: `已切换到「${m?.name || m?.model || id}」，后续对话将使用该模型的独立配置`,
+    };
+  } catch (e: any) {
+    modelMsg.value = { ok: false, text: e?.message || String(e) };
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function deleteModel(id: string) {
+  if (models.value.length <= 1) {
+    modelMsg.value = { ok: false, text: "至少需要保留一个模型，无法删除最后一个模型" };
+    return;
+  }
+  const target = models.value.find((m) => m.id === id);
+  if (!window.confirm(`确定删除模型配置「${target?.name || target?.model || id}」？其独立 API Key 也会一并删除。`)) {
+    return;
+  }
+  busy.value = "delete";
+  modelMsg.value = null;
+  try {
+    const res = await api<ConfigPayload>(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+    emit("saved", res);
+    if (selectedId.value === id) {
+      selectedId.value = pickInitialId(res);
+      const fresh = payloadModels(res).find((m) => m.id === selectedId.value) || null;
+      if (selectedId.value === NEW_ID) loadModelForm(null);
+      else loadModelForm(fresh);
+    }
+    modelMsg.value = { ok: true, text: "模型配置已删除" };
+  } catch (e: any) {
+    modelMsg.value = { ok: false, text: e?.message || String(e) };
   } finally {
     busy.value = "";
   }
@@ -263,7 +433,7 @@ async function saveRules() {
 }
 
 const tabs = computed(() => [
-  { id: "model" as TabId, icon: "sparkles", title: "模型", desc: "端点、密钥与上下文" },
+  { id: "model" as TabId, icon: "sparkles", title: "模型", desc: "多模型、端点、密钥与参数" },
   { id: "runtime" as TabId, icon: "sliders", title: "运行环境", desc: "目录、限额与回收", dot: props.payload.cgroup.ok ? "ok" : "warn" },
   {
     id: "rules" as TabId,
@@ -323,88 +493,203 @@ onMounted(loadRules);
           <section v-show="activeTab === 'model'" class="panel-section">
             <div class="panel-head">
               <h3>模型接入</h3>
-              <p>通过扩展注册 OpenAI 兼容自定义 Provider（<code>fnos-custom</code>），由 Ling 子进程直接请求模型端点。</p>
+              <p>支持同一供应商下保存多个模型配置。每个模型独立持久化端点、模型 ID、API Key、上下文窗口与最大输出，切换当前模型后新的请求按所选模型配置执行。</p>
             </div>
 
-            <div class="form-card">
-              <div class="field-label">服务商预设</div>
-              <div class="preset-grid">
-                <button
-                  v-for="p in presets"
-                  :key="p.id"
-                  type="button"
-                  class="preset-tile"
-                  :class="{ active: model.provider_preset === p.id }"
-                  @click="pickPreset(p)"
-                >
-                  <span class="preset-check"><Icon v-if="model.provider_preset === p.id" name="check" :size="12" :stroke-width="2.6" /></span>
-                  <strong>{{ p.label }}</strong>
-                  <small>{{ presetHost(p) }}</small>
-                </button>
-              </div>
-
-              <div class="field">
-                <label for="set-base-url">API 地址</label>
-                <div class="input-wrap">
-                  <Icon name="globe" :size="15" />
-                  <input id="set-base-url" v-model="model.base_url" type="url" placeholder="https://api.scnet.cn/api/llm/v1" autocomplete="off" spellcheck="false" />
+            <div class="model-manager">
+              <aside class="model-list-panel" aria-label="模型列表">
+                <div class="model-list-head">
+                  <span>已保存模型</span>
+                  <span class="count-pill">{{ models.length }}</span>
                 </div>
-              </div>
+                <div class="model-list">
+                  <div
+                    v-for="m in models"
+                    :key="m.id"
+                    class="model-item"
+                    :class="{ selected: selectedId === m.id, active: m.id === activeModelId }"
+                    role="button"
+                    tabindex="0"
+                    :title="m.base_url"
+                    @click="selectModel(m.id)"
+                    @keydown.enter="selectModel(m.id)"
+                  >
+                    <span class="model-item-ico">
+                      <Icon :name="m.id === activeModelId ? 'check' : 'bot'" :size="15" />
+                    </span>
+                    <span class="model-item-text">
+                      <strong>{{ m.name || m.model }}</strong>
+                      <small>{{ m.model }}</small>
+                      <span class="model-item-tags">
+                        <span class="mini-tag">{{ presetLabel(m.provider_preset) }}</span>
+                        <span v-if="m.id === activeModelId" class="mini-tag current">当前</span>
+                        <span v-if="!m.has_api_key" class="mini-tag warn">无 Key</span>
+                      </span>
+                    </span>
+                    <span class="model-item-actions">
+                      <button
+                        v-if="m.id !== activeModelId"
+                        class="mini-action"
+                        type="button"
+                        title="设为当前模型"
+                        :disabled="busy !== ''"
+                        @click.stop="activateModel(m.id)"
+                      >
+                        <Icon name="zap" :size="13" />
+                      </button>
+                      <button
+                        class="mini-action danger"
+                        type="button"
+                        title="删除模型"
+                        :disabled="busy !== '' || models.length <= 1"
+                        @click.stop="deleteModel(m.id)"
+                      >
+                        <Icon name="trash" :size="13" />
+                      </button>
+                    </span>
+                  </div>
+                  <button
+                    class="model-add-btn"
+                    :class="{ selected: isNew }"
+                    type="button"
+                    @click="selectModel(NEW_ID)"
+                  >
+                    <Icon name="plus" :size="15" /> 添加模型
+                  </button>
+                </div>
+                <p class="model-list-hint">
+                  <Icon name="info" :size="12" />
+                  同一供应商可添加多个模型；新模型沿用当前供应商端点，只需填写新的模型 ID。
+                </p>
+              </aside>
 
-              <div class="grid2">
-                <div class="field">
-                  <label for="set-model-id">模型 ID</label>
-                  <div class="input-wrap">
-                    <Icon name="sparkles" :size="15" />
-                    <input id="set-model-id" v-model="model.model" type="text" placeholder="SCNet-Max" autocomplete="off" spellcheck="false" />
+              <div class="model-editor">
+                <div class="model-editor-head">
+                  <div>
+                    <h4>{{ isNew ? "添加模型" : "编辑模型配置" }}</h4>
+                    <p v-if="!isNew" class="model-editor-sub">
+                      <code>{{ selectedModel?.id }}</code>
+                      <span>· 独立 Key：{{ selectedModel?.has_api_key ? "已配置" : "未配置" }}</span>
+                    </p>
+                    <p v-else class="model-editor-sub">默认沿用当前模型的供应商与端点，可按需修改</p>
+                  </div>
+                  <span v-if="!isNew && isActiveModel" class="mini-tag current"><Icon name="check" :size="11" /> 当前使用中</span>
+                  <span v-else-if="!isNew" class="mini-tag">未设为当前</span>
+                </div>
+
+                <div class="form-card">
+                  <div class="grid2">
+                    <div class="field">
+                      <label for="set-model-name">显示名称</label>
+                      <div class="input-wrap">
+                        <Icon name="bot" :size="15" />
+                        <input
+                          id="set-model-name"
+                          v-model="modelForm.name"
+                          type="text"
+                          placeholder="如：SCNet Max / 快速草稿"
+                          autocomplete="off"
+                        />
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label v-if="!isNew" for="set-model-id">模型 ID</label>
+                      <label v-else for="set-model-id">模型 ID（同一供应商可配置多个）</label>
+                      <div class="input-wrap">
+                        <Icon name="sparkles" :size="15" />
+                        <input
+                          id="set-model-id"
+                          v-model="modelForm.model"
+                          type="text"
+                          placeholder="SCNet-Max / GLM-5.3-Flash …"
+                          autocomplete="off"
+                          spellcheck="false"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="field-label">服务商预设</div>
+                  <div class="preset-grid">
+                    <button
+                      v-for="p in presets"
+                      :key="p.id"
+                      type="button"
+                      class="preset-tile"
+                      :class="{ active: modelForm.provider_preset === p.id }"
+                      @click="pickPreset(p)"
+                    >
+                      <span class="preset-check"><Icon v-if="modelForm.provider_preset === p.id" name="check" :size="12" :stroke-width="2.6" /></span>
+                      <strong>{{ p.label }}</strong>
+                      <small>{{ presetHost(p) }}</small>
+                    </button>
+                  </div>
+
+                  <div class="field">
+                    <label for="set-base-url">API 地址</label>
+                    <div class="input-wrap">
+                      <Icon name="globe" :size="15" />
+                      <input id="set-base-url" v-model="modelForm.base_url" type="url" placeholder="https://api.scnet.cn/api/llm/v1" autocomplete="off" spellcheck="false" />
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <label for="set-api-key">API Key（仅属于当前模型配置）</label>
+                    <div class="input-wrap">
+                      <Icon name="key" :size="15" />
+                      <input
+                        id="set-api-key"
+                        v-model="modelForm.api_key"
+                        type="password"
+                        :placeholder="selectedModel?.has_api_key && !isNew ? '该模型已配置（留空不修改）' : '请输入该模型的 API Key'"
+                        autocomplete="new-password"
+                      />
+                    </div>
+                    <p class="field-hint">
+                      <Icon name="lock" :size="12" />
+                      每个模型独立保存 Key 到服务器 <code>secrets/models/&lt;id&gt;.key</code>（0600），不会覆盖其他模型，也不会回显到前端、日志或审计中。
+                    </p>
+                  </div>
+
+                  <div class="grid2">
+                    <div class="field">
+                      <label for="set-ctx">上下文窗口（tokens）</label>
+                      <div class="input-wrap">
+                        <Icon name="message-circle" :size="15" />
+                        <input id="set-ctx" v-model.number="modelForm.context_window" type="number" min="4096" step="1024" />
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="set-max">最大输出（tokens）</label>
+                      <div class="input-wrap">
+                        <Icon name="corner-down-left" :size="15" />
+                        <input id="set-max" v-model.number="modelForm.max_tokens" type="number" min="256" step="256" />
+                      </div>
+                    </div>
                   </div>
                 </div>
-                <div class="field">
-                  <label for="set-api-key">API Key</label>
-                  <div class="input-wrap">
-                    <Icon name="key" :size="15" />
-                    <input
-                      id="set-api-key"
-                      v-model="model.api_key"
-                      type="password"
-                      :placeholder="payload.has_api_key ? '已配置（留空不修改）' : '请输入 API Key'"
-                      autocomplete="new-password"
-                    />
-                  </div>
+
+                <div class="panel-actions">
+                  <button class="btn" type="button" :disabled="busy !== ''" @click="saveModel">
+                    <Icon :name="busy === 'model' ? 'loader' : 'check'" :size="16" :spin="busy === 'model'" />
+                    {{ isNew ? "添加模型" : "保存修改" }}
+                  </button>
+                  <button class="btn primary" type="button" :disabled="busy !== ''" @click="saveAndTest">
+                    <Icon :name="busy === 'test' ? 'loader' : 'zap'" :size="16" :spin="busy === 'test'" />
+                    {{ busy === "test" ? "测试中…" : "保存并测试" }}
+                  </button>
+                  <button v-if="isNew" class="btn" type="button" :disabled="busy !== ''" @click="saveNewAndActivate">
+                    <Icon name="check" :size="16" /> 添加并设为当前
+                  </button>
+                  <button v-if="!isNew && !isActiveModel" class="btn" type="button" :disabled="busy !== ''" @click="activateModel(selectedId)">
+                    <Icon name="zap" :size="16" /> 设为当前模型
+                  </button>
+                </div>
+                <div v-if="modelMsg" class="notice" :class="modelMsg.ok ? 'ok' : 'err'">
+                  <Icon :name="modelMsg.ok ? 'check' : 'alert-triangle'" :size="15" />
+                  <span>{{ modelMsg.text }}</span>
                 </div>
               </div>
-              <p class="field-hint"><Icon name="lock" :size="12" /> Key 仅保存在服务器 <code>secrets/api_key</code>（权限 0600），通过环境变量传给 Ling，不会回显到前端、日志或审计中。</p>
-
-              <div class="grid2">
-                <div class="field">
-                  <label for="set-ctx">上下文窗口（tokens）</label>
-                  <div class="input-wrap">
-                    <Icon name="message-circle" :size="15" />
-                    <input id="set-ctx" v-model.number="model.context_window" type="number" min="4096" step="1024" />
-                  </div>
-                </div>
-                <div class="field">
-                  <label for="set-max">最大输出（tokens）</label>
-                  <div class="input-wrap">
-                    <Icon name="corner-down-left" :size="15" />
-                    <input id="set-max" v-model.number="model.max_tokens" type="number" min="256" step="256" />
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="panel-actions">
-              <button class="btn" type="button" :disabled="busy !== ''" @click="saveModel">
-                <Icon name="check" :size="16" /> 保存
-              </button>
-              <button class="btn primary" type="button" :disabled="busy !== ''" @click="saveAndTest">
-                <Icon :name="busy === 'test' ? 'loader' : 'zap'" :size="16" :spin="busy === 'test'" />
-                {{ busy === "test" ? "测试中…" : "保存并测试" }}
-              </button>
-            </div>
-            <div v-if="modelMsg" class="notice" :class="modelMsg.ok ? 'ok' : 'err'">
-              <Icon :name="modelMsg.ok ? 'check' : 'alert-triangle'" :size="15" />
-              <span>{{ modelMsg.text }}</span>
             </div>
           </section>
 

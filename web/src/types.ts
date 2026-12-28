@@ -1,5 +1,16 @@
 export type PermissionMode = "off" | "auto" | "smart" | "strict";
 
+export interface ModelProfile {
+  id: string;
+  name: string;
+  provider_preset: string;
+  base_url: string;
+  model: string;
+  context_window: number;
+  max_tokens: number;
+  has_api_key?: boolean;
+}
+
 export interface Config {
   provider_preset: string;
   base_url: string;
@@ -12,6 +23,9 @@ export interface Config {
   context_window: number;
   max_tokens: number;
   idle_timeout_min: number;
+  /** Multi-model registry (mirrors the active model in scalar fields above). */
+  models?: ModelProfile[];
+  active_model_id?: string;
 }
 
 export interface CgroupStatus {
@@ -22,6 +36,9 @@ export interface CgroupStatus {
 
 export interface ConfigPayload {
   config: Config;
+  models?: ModelProfile[];
+  active_model_id?: string;
+  active_model?: ModelProfile | null;
   has_api_key: boolean;
   permission_mode: PermissionMode;
   cgroup: CgroupStatus;

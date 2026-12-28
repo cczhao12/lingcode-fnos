@@ -1,5 +1,5 @@
 use crate::audit::{app_log, now_ms};
-use crate::config::{self, RulesFile};
+use crate::config::{self, ModelProfile, RulesFile};
 use crate::session::{self, Session};
 use crate::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -8,12 +8,12 @@ use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -29,6 +29,15 @@ fn api_and_static_routes() -> Router<Arc<AppState>> {
         .route("/api/me", get(api_me))
         .route("/api/config", get(api_get_config).put(api_put_config))
         .route("/api/config/test", post(api_config_test))
+        .route("/api/models", get(api_list_models).post(api_create_model))
+        .route(
+            "/api/models/{id}",
+            put(api_update_model).patch(api_update_model).delete(api_delete_model),
+        )
+        .route(
+            "/api/models/{id}/activate",
+            post(api_activate_model).put(api_activate_model),
+        )
         .route("/api/permission-mode", get(api_get_mode).put(api_put_mode))
         .route("/api/rules", get(api_get_rules).put(api_put_rules))
         .route("/api/rules/whitelist", post(api_add_whitelist))
@@ -148,8 +157,36 @@ async fn api_me(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Respons
     .into_response()
 }
 
+fn model_view(app: &AppState, m: &ModelProfile) -> Value {
+    let mut v = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "has_api_key".into(),
+            json!(config::load_model_key(&app.var, &m.id).is_some()),
+        );
+    }
+    v
+}
+
 fn config_payload(app: &AppState) -> Value {
     let cfg = app.config_snapshot();
+    let models: Vec<Value> = cfg.models.iter().map(|m| model_view(app, m)).collect();
+    let active_view = models
+        .iter()
+        .find(|m| {
+            m.get("id").and_then(|v| v.as_str()) == Some(cfg.active_model_id.as_str())
+        })
+        .cloned()
+        .unwrap_or(Value::Null);
+    let active_has_key = active_view
+        .get("has_api_key")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut cfg_json = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = cfg_json.as_object_mut() {
+        obj.insert("models".into(), Value::Array(models.clone()));
+        obj.insert("active_model_id".into(), json!(cfg.active_model_id));
+    }
     let cg = app
         .cgroup_status
         .lock()
@@ -160,8 +197,11 @@ fn config_payload(app: &AppState) -> Value {
             checked_at: 0,
         });
     json!({
-        "config": cfg,
-        "has_api_key": app.current_key().is_some(),
+        "config": cfg_json,
+        "models": models,
+        "active_model_id": cfg.active_model_id,
+        "active_model": active_view,
+        "has_api_key": active_has_key,
         "permission_mode": app.mode(),
         "cgroup": cg,
         "runtime_exists": app.runtime_bin.exists(),
@@ -173,6 +213,86 @@ fn config_payload(app: &AppState) -> Value {
 
 async fn api_get_config(State(app): State<Arc<AppState>>) -> Response {
     Json(config_payload(&app)).into_response()
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct ModelInput {
+    id: Option<String>,
+    name: Option<String>,
+    provider_preset: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    #[serde(default)]
+    activate: Option<bool>,
+}
+
+fn next_model_id(models: &[ModelProfile], taken: &HashSet<String>) -> String {
+    loop {
+        let id = format!("m-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        if !models.iter().any(|m| m.id == id) && !taken.contains(&id) {
+            return id;
+        }
+    }
+}
+
+fn apply_model_input(m: &mut ModelProfile, inp: &ModelInput) {
+    if let Some(v) = &inp.name {
+        m.name = v.trim().to_string();
+    }
+    if let Some(v) = &inp.provider_preset {
+        m.provider_preset = v.trim().to_string();
+    }
+    if let Some(v) = &inp.base_url {
+        m.base_url = v.trim().to_string();
+    }
+    if let Some(v) = &inp.model {
+        m.model = v.trim().to_string();
+    }
+    if let Some(v) = inp.context_window {
+        m.context_window = v;
+    }
+    if let Some(v) = inp.max_tokens {
+        m.max_tokens = v;
+    }
+    if m.provider_preset.trim().is_empty() {
+        m.provider_preset = "custom".into();
+    }
+    if m.name.trim().is_empty() {
+        m.name = if m.model.trim().is_empty() {
+            m.id.clone()
+        } else {
+            m.model.trim().to_string()
+        };
+    }
+}
+
+fn new_profile(id: String) -> ModelProfile {
+    ModelProfile {
+        id,
+        name: String::new(),
+        provider_preset: "custom".into(),
+        base_url: String::new(),
+        model: String::new(),
+        context_window: 128000,
+        max_tokens: 8192,
+    }
+}
+
+/// Persist config after validation, update in-memory snapshot and optionally bump epoch
+/// (epoch bump makes idle Ling sessions respawn with the new active model config).
+fn persist_config(app: &AppState, cfg: &config::Config, bump_epoch: bool) -> Result<(), String> {
+    config::validate_config(cfg)?;
+    config::save_config(&app.var, cfg)?;
+    app.set_config(cfg.clone());
+    if bump_epoch {
+        app.config_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -189,19 +309,137 @@ struct ConfigUpdate {
     max_tokens: Option<u32>,
     idle_timeout_min: Option<u64>,
     api_key: Option<String>,
+    /// Full model registry replacement (each item may carry its own `api_key`).
+    models: Option<Vec<ModelInput>>,
+    /// Active model profile id after the update.
+    active_model_id: Option<String>,
 }
 
 async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<ConfigUpdate>) -> Response {
+    let _guard = app.config_write.lock().await;
     let mut cfg = app.config_snapshot();
-    if let Some(v) = upd.provider_preset {
-        cfg.provider_preset = v.trim().to_string();
+    let mut removed_ids: Vec<String> = Vec::new();
+    let mut pending_keys: Vec<(String, String)> = Vec::new();
+
+    // 1) Optional full registry replacement (supports independent api_key per model).
+    if let Some(inputs) = upd.models {
+        if inputs.is_empty() {
+            return json_err(StatusCode::BAD_REQUEST, "至少需要保留一个模型");
+        }
+        if inputs.len() > 64 {
+            return json_err(StatusCode::BAD_REQUEST, "模型数量不能超过 64 个");
+        }
+        let old_ids: HashSet<String> = cfg.models.iter().map(|m| m.id.clone()).collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut new_models: Vec<ModelProfile> = Vec::new();
+        for inp in inputs {
+            let mut id = inp.id.clone().unwrap_or_default().trim().to_string();
+            if id.is_empty() {
+                id = next_model_id(&cfg.models, &seen);
+            }
+            if !config::validate_model_id(&id) {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "模型配置 ID 只能包含字母、数字、-、_，长度 1~64",
+                );
+            }
+            if !seen.insert(id.clone()) {
+                return json_err(StatusCode::BAD_REQUEST, format!("模型配置 ID 重复：{id}"));
+            }
+            let mut m = cfg
+                .models
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+                .unwrap_or_else(|| new_profile(id.clone()));
+            m.id = id.clone();
+            apply_model_input(&mut m, &inp);
+            if let Err(e) = config::validate_model_profile(&m) {
+                return json_err(StatusCode::BAD_REQUEST, e);
+            }
+            if inp.clear_api_key {
+                pending_keys.push((id.clone(), String::new()));
+            } else if let Some(k) = inp
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if k.len() > 4096 {
+                    return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
+                }
+                pending_keys.push((id.clone(), k.to_string()));
+            }
+            new_models.push(m);
+        }
+        removed_ids = old_ids.into_iter().filter(|id| !seen.contains(id)).collect();
+        cfg.models = new_models;
     }
-    if let Some(v) = upd.base_url {
-        cfg.base_url = v.trim().to_string();
+
+    // 2) Active model selection.
+    if let Some(v) = &upd.active_model_id {
+        let id = v.trim().to_string();
+        if !cfg.models.iter().any(|m| m.id == id) {
+            return json_err(StatusCode::BAD_REQUEST, format!("当前模型不存在：{id}"));
+        }
+        cfg.active_model_id = id;
+    } else if !cfg.models.iter().any(|m| m.id == cfg.active_model_id) {
+        cfg.active_model_id = cfg.models.first().map(|m| m.id.clone()).unwrap_or_default();
     }
-    if let Some(v) = upd.model {
-        cfg.model = v.trim().to_string();
+
+    // 3) Legacy scalar model fields update the active profile only.
+    let active_id = cfg.active_model_id.clone();
+    if upd.provider_preset.is_some()
+        || upd.base_url.is_some()
+        || upd.model.is_some()
+        || upd.context_window.is_some()
+        || upd.max_tokens.is_some()
+    {
+        if let Some(m) = cfg.models.iter_mut().find(|m| m.id == active_id) {
+            if let Some(v) = &upd.provider_preset {
+                m.provider_preset = v.trim().to_string();
+                if m.provider_preset.is_empty() {
+                    m.provider_preset = "custom".into();
+                }
+            }
+            if let Some(v) = &upd.base_url {
+                m.base_url = v.trim().to_string();
+            }
+            if let Some(v) = &upd.model {
+                m.model = v.trim().to_string();
+            }
+            if let Some(v) = upd.context_window {
+                m.context_window = v;
+            }
+            if let Some(v) = upd.max_tokens {
+                m.max_tokens = v;
+            }
+        }
     }
+
+    // 4) Keys: bulk per-model key updates, then legacy top-level api_key for active model.
+    for (id, key) in &pending_keys {
+        if key.is_empty() {
+            config::delete_model_key(&app.var, id);
+        } else if let Err(e) = config::save_model_key(&app.var, id, key) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    if let Some(k) = upd
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if k.len() > 4096 {
+            return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
+        }
+        if let Err(e) = config::save_model_key(&app.var, &cfg.active_model_id, k) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+
+    // 5) Runtime / environment fields.
     if let Some(v) = upd.workspace_root {
         cfg.workspace_root = v.trim().to_string();
     }
@@ -217,47 +455,259 @@ async fn api_put_config(State(app): State<Arc<AppState>>, Json(upd): Json<Config
     if let Some(v) = upd.approval_timeout_sec {
         cfg.approval_timeout_sec = v;
     }
-    if let Some(v) = upd.context_window {
-        cfg.context_window = v;
-    }
-    if let Some(v) = upd.max_tokens {
-        cfg.max_tokens = v;
-    }
     if let Some(v) = upd.idle_timeout_min {
         cfg.idle_timeout_min = v;
     }
-    // Empty api_key means "keep existing"; a non-empty value replaces the stored secret.
-    let new_key = upd.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    if let Err(e) = config::validate_config(&cfg) {
-        return json_err(StatusCode::BAD_REQUEST, e);
+
+    config::sync_active_mirror(&mut cfg);
+    if let Err(e) = persist_config(&app, &cfg, true) {
+        let status = if config::validate_config(&cfg).is_err() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return json_err(status, e);
     }
-    if let Some(k) = &new_key {
-        if k.len() > 4096 {
-            return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
-        }
-        if let Err(e) = config::save_api_key(&app.var, k) {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-        if let Ok(mut g) = app.api_key.write() {
-            *g = Some(k.clone());
-        }
+    for id in &removed_ids {
+        config::delete_model_key(&app.var, id);
     }
-    if let Err(e) = config::save_config(&app.var, &cfg) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    if let Ok(mut g) = app.config.write() {
-        *g = cfg;
-    }
-    app.config_epoch.fetch_add(1, Ordering::SeqCst);
-    // Ensure workspace root exists when changed.
-    let root = app.config_snapshot().workspace_root;
+    let root = cfg.workspace_root.clone();
     let _ = fs::create_dir_all(&root);
     app_log("配置已更新（配置版本 epoch 递增，空闲会话进程将按新配置重建）");
     Json(config_payload(&app)).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Model management REST (multi-model profiles, per-model params & API keys)
+// ---------------------------------------------------------------------------
+
+async fn api_list_models(State(app): State<Arc<AppState>>) -> Response {
+    let cfg = app.config_snapshot();
+    let models: Vec<Value> = cfg.models.iter().map(|m| model_view(&app, m)).collect();
+    Json(json!({
+        "ok": true,
+        "models": models,
+        "active_model_id": cfg.active_model_id,
+    }))
+    .into_response()
+}
+
+async fn api_create_model(
+    State(app): State<Arc<AppState>>,
+    Json(inp): Json<ModelInput>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    if cfg.models.len() >= 64 {
+        return json_err(StatusCode::BAD_REQUEST, "模型数量不能超过 64 个");
+    }
+    let mut id = inp.id.clone().unwrap_or_default().trim().to_string();
+    if id.is_empty() {
+        let empty = HashSet::new();
+        id = next_model_id(&cfg.models, &empty);
+    }
+    if !config::validate_model_id(&id) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "模型配置 ID 只能包含字母、数字、-、_，长度 1~64",
+        );
+    }
+    if cfg.models.iter().any(|m| m.id == id) {
+        return json_err(StatusCode::BAD_REQUEST, format!("模型配置 ID 已存在：{id}"));
+    }
+    let mut m = new_profile(id.clone());
+    apply_model_input(&mut m, &inp);
+    if let Err(e) = config::validate_model_profile(&m) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    let activate = inp.activate.unwrap_or(cfg.models.is_empty());
+    cfg.models.push(m.clone());
+    if activate {
+        cfg.active_model_id = m.id.clone();
+    }
+    config::sync_active_mirror(&mut cfg);
+    if inp.clear_api_key {
+        config::delete_model_key(&app.var, &m.id);
+    }
+    if let Some(k) = inp
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if k.len() > 4096 {
+            return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
+        }
+        if let Err(e) = config::save_model_key(&app.var, &m.id, k) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    if let Err(e) = persist_config(&app, &cfg, activate) {
+        let status = if config::validate_config(&cfg).is_err() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return json_err(status, e);
+    }
+    app_log(&format!(
+        "已添加模型配置（id={} model={} preset={} active={}）",
+        m.id, m.model, m.provider_preset, activate
+    ));
+    let mut payload = config_payload(&app);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("model".into(), model_view(&app, &m));
+    }
+    Json(payload).into_response()
+}
+
+async fn api_update_model(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(inp): Json<ModelInput>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(idx) = cfg.models.iter().position(|m| m.id == id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{id}"));
+    };
+    let was_active = cfg.active_model_id == id;
+    let old_key = if was_active {
+        config::load_model_key(&app.var, &id).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut m = cfg.models[idx].clone();
+    apply_model_input(&mut m, &inp);
+    if let Err(e) = config::validate_model_profile(&m) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    let profile_changed = m != cfg.models[idx];
+    cfg.models[idx] = m.clone();
+    config::sync_active_mirror(&mut cfg);
+
+    // Only this model's key file is touched; other models stay untouched.
+    if inp.clear_api_key {
+        config::delete_model_key(&app.var, &id);
+    }
+    if let Some(k) = inp
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if k.len() > 4096 {
+            return json_err(StatusCode::BAD_REQUEST, "API Key 过长");
+        }
+        if let Err(e) = config::save_model_key(&app.var, &id, k) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let key_changed = if was_active {
+        old_key != config::load_model_key(&app.var, &id).unwrap_or_default()
+    } else {
+        false
+    };
+    let bump = was_active && (profile_changed || key_changed);
+    if let Err(e) = persist_config(&app, &cfg, bump) {
+        let status = if config::validate_config(&cfg).is_err() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return json_err(status, e);
+    }
+    app_log(&format!(
+        "已更新模型配置（id={} model={} active={} bump={}）",
+        m.id, m.model, was_active, bump
+    ));
+    let mut payload = config_payload(&app);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("model".into(), model_view(&app, &m));
+    }
+    Json(payload).into_response()
+}
+
+async fn api_delete_model(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(idx) = cfg.models.iter().position(|m| m.id == id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{id}"));
+    };
+    if cfg.models.len() <= 1 {
+        return json_err(StatusCode::BAD_REQUEST, "至少需要保留一个模型，无法删除最后一个模型");
+    }
+    let was_active = cfg.active_model_id == id;
+    cfg.models.remove(idx);
+    if was_active {
+        cfg.active_model_id = cfg.models.first().map(|m| m.id.clone()).unwrap_or_default();
+    }
+    config::sync_active_mirror(&mut cfg);
+    if let Err(e) = persist_config(&app, &cfg, was_active) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    config::delete_model_key(&app.var, &id);
+    app_log(&format!(
+        "已删除模型配置（id={} active_switched={}）",
+        id, was_active
+    ));
+    let mut payload = config_payload(&app);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("deleted_id".into(), json!(id));
+    }
+    Json(payload).into_response()
+}
+
+async fn api_activate_model(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let mut cfg = app.config_snapshot();
+    let Some(model) = cfg.models.iter().find(|m| m.id == id).cloned() else {
+        return json_err(StatusCode::NOT_FOUND, format!("模型配置不存在：{id}"));
+    };
+    let changed = cfg.active_model_id != id;
+    if changed {
+        cfg.active_model_id = id.clone();
+        config::sync_active_mirror(&mut cfg);
+        if let Err(e) = persist_config(&app, &cfg, true) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        let key = app.current_key();
+        app.audit.write(
+            json!({
+                "event": "model_switched",
+                "active_model_id": model.id,
+                "model": model.model,
+                "provider_preset": model.provider_preset,
+                "base_url": model.base_url,
+            }),
+            key.as_deref(),
+        );
+        app_log(&format!(
+            "当前模型已切换（id={} model={} preset={}）",
+            model.id, model.model, model.provider_preset
+        ));
+    }
+    let mut payload = config_payload(&app);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("active_model".into(), model_view(&app, &model));
+    }
+    Json(payload).into_response()
+}
+
 #[derive(Deserialize, Default)]
 struct TestReq {
+    /// Test a specific saved model profile (uses its own endpoint/model/params/key).
+    profile_id: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
@@ -267,38 +717,76 @@ struct TestReq {
 
 async fn api_config_test(State(app): State<Arc<AppState>>, Json(req): Json<TestReq>) -> Response {
     let cfg = app.config_snapshot();
+    let profile = match req
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => match cfg.models.iter().find(|m| m.id == id).cloned() {
+            Some(p) => Some(p),
+            None => {
+                return Json(json!({"ok": false, "error": format!("模型配置不存在：{id}")}))
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+    let base_profile = profile
+        .clone()
+        .or_else(|| cfg.active_model().cloned())
+        .unwrap_or_default();
     let base_url = req
         .base_url
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.base_url.clone());
+        .unwrap_or_else(|| base_profile.base_url.clone());
     let model = req
         .model
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.model.clone());
+        .unwrap_or_else(|| base_profile.model.clone());
+    // Explicit key > selected profile's own key > active model key (legacy no-profile call).
     let key = req
         .api_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| app.current_key())
+        .or_else(|| {
+            if let Some(p) = &profile {
+                config::load_model_key(&app.var, &p.id)
+            } else {
+                app.current_key()
+            }
+        })
         .unwrap_or_default();
-    let cw = req.context_window.unwrap_or(cfg.context_window);
-    let mt = req.max_tokens.unwrap_or(cfg.max_tokens);
+    let cw = req.context_window.unwrap_or(base_profile.context_window);
+    let mt = req.max_tokens.unwrap_or(base_profile.max_tokens);
     if key.is_empty() {
         return Json(json!({"ok": false, "error": "尚未配置 API Key"}))
             .into_response();
     }
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) || base_url.chars().any(|c| c.is_whitespace()) {
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+        || base_url.chars().any(|c| c.is_whitespace())
+    {
         return Json(json!({"ok": false, "error": "API 地址必须以 http:// 或 https:// 开头"}))
             .into_response();
     }
-    if model.is_empty() {
-        return Json(json!({"ok": false, "error": "模型 ID 不能为空"})).into_response();
+    if model.is_empty() || model.len() > 200 {
+        return Json(json!({"ok": false, "error": "模型 ID 不能为空且不超过 200 字符"}))
+            .into_response();
+    }
+    if !(4096..=2_000_000).contains(&cw) {
+        return Json(json!({"ok": false, "error": "上下文窗口需在 4096 ~ 2000000 之间"}))
+            .into_response();
+    }
+    if !(256..=131072).contains(&mt) {
+        return Json(json!({"ok": false, "error": "最大输出 tokens 需在 256 ~ 131072 之间"}))
+            .into_response();
     }
     let started = now_ms();
     let res = run_model_test(&app, &base_url, &model, &key, cw, mt).await;
     let elapsed = now_ms().saturating_sub(started);
+    let profile_id = profile.as_ref().map(|p| p.id.clone());
     match res {
         Ok(reply) => Json(json!({
             "ok": true,
@@ -306,6 +794,7 @@ async fn api_config_test(State(app): State<Arc<AppState>>, Json(req): Json<TestR
             "elapsed_ms": elapsed,
             "model": model,
             "base_url": base_url,
+            "profile_id": profile_id,
         }))
         .into_response(),
         Err(e) => {
@@ -316,6 +805,7 @@ async fn api_config_test(State(app): State<Arc<AppState>>, Json(req): Json<TestR
                 "elapsed_ms": elapsed,
                 "model": model,
                 "base_url": base_url,
+                "profile_id": profile_id,
             }))
             .into_response()
         }

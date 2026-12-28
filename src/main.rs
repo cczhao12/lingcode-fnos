@@ -34,7 +34,8 @@ pub struct AppState {
     pub dev_mode: bool,
     pub config: RwLock<Config>,
     pub config_epoch: AtomicU64,
-    pub api_key: RwLock<Option<String>>,
+    /// Serializes config/model mutations so concurrent saves cannot overwrite each other.
+    pub config_write: AsyncMutex<()>,
     pub sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
     pub cgroup_status: Mutex<CgroupStatus>,
     pub rules_lock: Mutex<()>,
@@ -64,8 +65,29 @@ impl AppState {
     pub fn rules(&self) -> RulesFile {
         config::load_or_init_rules(&self.var)
     }
+    /// API key of the currently active model (from its own `secrets/models/<id>.key`).
     pub fn current_key(&self) -> Option<String> {
-        self.api_key.read().map(|g| g.clone()).unwrap_or(None)
+        let cfg = self.config_snapshot();
+        let id = if !cfg.active_model_id.trim().is_empty() {
+            cfg.active_model_id.trim().to_string()
+        } else {
+            cfg.active_model().map(|m| m.id.clone()).unwrap_or_default()
+        };
+        if id.is_empty() {
+            return None;
+        }
+        config::load_model_key(&self.var, &id)
+    }
+    pub fn active_model(&self) -> Option<config::ModelProfile> {
+        self.config_snapshot().active_model().cloned()
+    }
+    pub fn model_key(&self, id: &str) -> Option<String> {
+        config::load_model_key(&self.var, id)
+    }
+    pub fn set_config(&self, cfg: Config) {
+        if let Ok(mut g) = self.config.write() {
+            *g = cfg;
+        }
     }
     pub fn config_snapshot(&self) -> Config {
         self.config
@@ -156,6 +178,7 @@ fn init_dirs(app: &AppState) -> Result<(), String> {
     for d in [
         app.var.clone(),
         config::secrets_dir(&app.var),
+        config::models_secrets_dir(&app.var),
         app.ling_home(),
         app.ling_agent(),
         app.sessions_dir(),
@@ -166,6 +189,10 @@ fn init_dirs(app: &AppState) -> Result<(), String> {
     }
     let _ = fs::set_permissions(
         config::secrets_dir(&app.var),
+        fs::Permissions::from_mode(0o700),
+    );
+    let _ = fs::set_permissions(
+        config::models_secrets_dir(&app.var),
         fs::Permissions::from_mode(0o700),
     );
     let _ = fs::set_permissions(
@@ -262,7 +289,6 @@ async fn main() {
     let base_path = normalize_base_path(&base_path_raw);
 
     let cfg = config::load_or_init_config(&var);
-    let api_key = config::load_api_key(&var);
     let _ = config::load_or_init_mode(&var);
     let _ = config::load_or_init_rules(&var);
 
@@ -278,7 +304,7 @@ async fn main() {
         dev_mode: cli.dev,
         config: RwLock::new(cfg),
         config_epoch: AtomicU64::new(1),
-        api_key: RwLock::new(api_key),
+        config_write: AsyncMutex::new(()),
         sessions: AsyncMutex::new(HashMap::new()),
         cgroup_status: Mutex::new(CgroupStatus {
             ok: false,

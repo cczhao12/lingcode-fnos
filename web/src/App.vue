@@ -92,7 +92,18 @@ let toastSeq = 0;
 let clockTimer: number | null = null;
 let closingIntentionally = false;
 
-const currentModel = computed(() => configPayload.value?.config.model || "未配置模型");
+const models = computed(() => configPayload.value?.models || configPayload.value?.config.models || []);
+const activeModelId = computed(
+  () => configPayload.value?.active_model_id || configPayload.value?.config.active_model_id || ""
+);
+const activeModel = computed(
+  () => models.value.find((m) => m.id === activeModelId.value) || configPayload.value?.active_model || null
+);
+const currentModel = computed(
+  () => activeModel.value?.name || activeModel.value?.model || configPayload.value?.config.model || "未配置模型"
+);
+const modelMenuOpen = ref(false);
+const modelSwitching = ref("");
 const isActive = computed(() => running.value || busy.value);
 const showScrollBtn = computed(() => !atBottom.value && messages.value.length > 0);
 const connLabel = computed(() => {
@@ -916,6 +927,36 @@ async function onSettingsSaved(p: ConfigPayload) {
   permissionMode.value = p.permission_mode;
 }
 
+async function switchModel(id: string) {
+  if (!id || id === activeModelId.value) {
+    modelMenuOpen.value = false;
+    return;
+  }
+  modelSwitching.value = id;
+  try {
+    const p = await api<ConfigPayload>(`/api/models/${encodeURIComponent(id)}/activate`, { method: "POST" });
+    configPayload.value = p;
+    permissionMode.value = p.permission_mode;
+    modelMenuOpen.value = false;
+    const m = p.active_model || (p.models || []).find((x) => x.id === id);
+    const label = m?.name || m?.model || id;
+    if (running.value || busy.value) {
+      toast(`已切换到 ${label}，当前回合结束后对下一条消息生效`, "ok");
+    } else {
+      toast(`已切换到 ${label}`, "ok");
+    }
+  } catch (e: any) {
+    toast("切换模型失败：" + (e?.message || String(e)), "error");
+  } finally {
+    modelSwitching.value = "";
+  }
+}
+
+function openSettingsFromMenu() {
+  modelMenuOpen.value = false;
+  openSettings();
+}
+
 async function onCopyClick(e: MouseEvent) {
   const target = (e.target as HTMLElement | null)?.closest(".copy-btn") as HTMLElement | null;
   if (!target) return;
@@ -1015,7 +1056,7 @@ onBeforeUnmount(() => {
           <span class="conn-pill compact" :class="connState">
             <i class="dot"></i>{{ connLabel }}
           </span>
-          <button class="side-model" type="button" :title="configPayload?.config.base_url" @click="openSettings">
+          <button class="side-model" type="button" :title="activeModel?.base_url || configPayload?.config.base_url" @click="openSettings">
             <Icon name="sparkles" :size="13" />
             <span>{{ currentModel }}</span>
           </button>
@@ -1048,10 +1089,55 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="topbar-right">
-          <button class="chip model-chip" type="button" :title="configPayload?.config.base_url || '模型设置'" @click="openSettings">
-            <Icon name="sparkles" :size="14" />
-            <span>{{ currentModel }}</span>
-          </button>
+          <div class="model-switcher">
+            <button
+              class="chip model-chip"
+              type="button"
+              :title="activeModel?.base_url || configPayload?.config.base_url || '模型设置'"
+              :aria-expanded="modelMenuOpen"
+              @click="modelMenuOpen = !modelMenuOpen"
+            >
+              <Icon name="sparkles" :size="14" />
+              <span>{{ currentModel }}</span>
+              <Icon name="chevron-down" :size="12" class="model-chip-chev" />
+            </button>
+            <template v-if="modelMenuOpen">
+              <div class="model-menu-mask" @click="modelMenuOpen = false"></div>
+              <div class="model-menu" role="menu" aria-label="切换当前模型">
+                <div class="model-menu-head">
+                  <span>切换当前模型</span>
+                  <span class="count-pill">{{ models.length }}</span>
+                </div>
+                <div class="model-menu-list">
+                  <button
+                    v-for="m in models"
+                    :key="m.id"
+                    type="button"
+                    class="model-menu-item"
+                    :class="{ active: m.id === activeModelId }"
+                    role="menuitem"
+                    :disabled="modelSwitching !== ''"
+                    @click="switchModel(m.id)"
+                  >
+                    <span class="mm-check">
+                      <Icon :name="m.id === activeModelId ? 'check' : 'circle-dot'" :size="14" />
+                    </span>
+                    <span class="mm-text">
+                      <strong>{{ m.name || m.model }}</strong>
+                      <small>
+                        {{ m.model }} · {{ m.provider_preset || "custom" }}
+                        <template v-if="!m.has_api_key"> · 未配置 Key</template>
+                      </small>
+                    </span>
+                    <Icon v-if="modelSwitching === m.id" name="loader" :size="14" :spin="true" />
+                  </button>
+                </div>
+                <button class="model-menu-manage" type="button" @click="openSettingsFromMenu">
+                  <Icon name="settings" :size="14" /> 管理模型配置（新增 / 删除 / 测试）
+                </button>
+              </div>
+            </template>
+          </div>
           <label class="mode-control" :class="'mode-' + permissionMode" :title="'权限模式：' + MODE_LABELS[permissionMode]">
             <Icon :name="MODE_ICON[permissionMode]" :size="15" />
             <select :value="permissionMode" aria-label="权限模式" @change="changeMode">

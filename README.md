@@ -10,7 +10,7 @@
 - **审批桥**：扩展 `ctx.ui.select` → RPC `extension_ui_request` → 后端 pending 表 + WebSocket 审批卡片 + 60s 超时 fail-close；无在线前端 / 切回 `off` 立即 `cancelled:true`。
 - **会话**：流式回复、工具调用折叠卡、关闭页面任务不中断、重连 `get_messages` 重建历史、空闲回收、服务重启后 `--session <file>` 续聊。
 - **运维**：cgroup v2 内存/CPU 限额（默认 3 GiB / 2 核）、回合结束 `chown -R --from=root:root cczhao12:Users <cwd>`（带路径防呆）、`audit.log` 审计（20 MiB 轮转、自动脱敏 Key）。
-- **模型**：OpenAI 兼容自定义端点（预设 SCNet / 蚂蚁 MaaS / ModelScope / 自定义），API Key 仅存 `var/secrets/api_key`（0600）并以环境变量注入子进程，不出现在命令行、日志或前端回显中。
+- **模型**：OpenAI 兼容自定义端点（预设 SCNet / 蚂蚁 MaaS / ModelScope / 自定义）。支持**多模型配置**：同一供应商下可添加多个模型，每个模型独立保存端点、模型 ID、上下文窗口、最大输出与 API Key；切换当前模型后，新的请求按该模型配置启动/重建 Ling 子进程。旧版单模型 `config.json` 与 `secrets/api_key` 自动迁移，旧字段继续作为当前模型镜像保留。API Key 仅存 `var/secrets/models/<id>.key`（0600，目录 0700）并以环境变量注入子进程，不出现在命令行、日志或前端回显中。
 - **安全边界**：正式模式只监听 `${TRIM_APPDEST}/app.sock`（权限 0666 供网关连接）；所有请求必须带 `X-Trim-Userid` 且 `X-Trim-Isadmin: true`（仅管理员）；WebSocket 校验同源 `Origin`。
 
 ## 仓库结构
@@ -38,8 +38,8 @@ lingcode-fnos/
 
 | 路径 | 内容 |
 |---|---|
-| `config.json` | 模型地址/模型 ID、工作目录（默认 `/vol1/1000/lingcode-workspaces`）、chown 目标（默认 `cczhao12:Users`）、cgroup 限额、审批超时、空闲回收 |
-| `secrets/api_key` | 模型 API Key（目录 0700、文件 0600） |
+| `config.json` | `models[]` 多模型列表（每项 `id/name/provider_preset/base_url/model/context_window/max_tokens`）、`active_model_id`；旧版顶层模型字段（`provider_preset/base_url/model/context_window/max_tokens`）作为当前模型镜像保留；工作目录、chown 目标、cgroup 限额、审批超时、空闲回收 |
+| `secrets/models/<id>.key` | 每个模型独立的 API Key（目录 0700、文件 0600）；旧版 `secrets/api_key` 启动时一次性迁移到 `secrets/models/default.key` 并保留原文件（`secrets/.legacy_key_migrated` 防止清空后回填） |
 | `permission-mode` | 单行 `off/auto/smart/strict`，缺失时创建为 `off` |
 | `rules.json` | 规则与白名单（默认 6 条精简内置规则：`rm -rf`、写系统路径、`.ssh`、下载管道执行、改系统目录权限、磁盘破坏操作） |
 | `sessions.json`、`sessions/` | 会话元数据；Ling 原生 session JSONL（`<ISO时间>_<uuid>.jsonl`） |
@@ -77,8 +77,18 @@ cargo test --target x86_64-unknown-linux-musl --no-run
 # 需准备：官方 lingcode/ 完整目录放到 runtime/lingcode；前端 dist 放到 www
 /tmp/ling-dev/bin/lingcode-fnos-server --dev --tcp 127.0.0.1:18099 \
   --dest /tmp/ling-dev --var /tmp/ling-dev/var --www /tmp/ling-dev/www --base-path ""
-# 通过设置接口 PUT /api/config 写入 base_url / model / workspace_root 与 api_key，或直接写 var/secrets/api_key（0600）
+# 通过设置接口 PUT /api/config 写入 base_url / model / workspace_root 与 api_key（旧版单模型写法仍兼容）
+# 新版多模型：/api/models 增删改、/api/models/<id>/activate 切换、/api/config/test 传 profile_id 测试指定模型
 ```
+
+### 多模型配置与旧版兼容
+
+- `GET /api/config` 返回 `config`（含 `models[]`、`active_model_id` 与旧版镜像字段）、顶层 `models[]`、`active_model`、`has_api_key`；模型对象只含 `has_api_key` 布尔值，绝不返回 Key 明文。
+- `POST /api/models` 新增（可带 `activate:true`）；`PUT/PATCH /api/models/<id>` 仅更新该模型并保留未提供的字段；`DELETE /api/models/<id>` 删除模型及其独立 Key（至少保留一个模型）；`POST/PUT /api/models/<id>/activate` 切换当前模型。
+- `PUT /api/config` 兼容旧客户端：`base_url/model/provider_preset/context_window/max_tokens` 仅更新当前模型，`api_key` 仅写入当前模型独立 Key；同时支持 `{ "models":[...], "active_model_id":"..." }`，每个模型项可带独立 `api_key`。
+- `POST /api/config/test` 支持 `{ "profile_id": "<模型配置 id>" }` 测试指定模型（使用该模型自己的端点/模型/Key/参数）；不传时沿用当前模型（旧行为）。
+- 迁移：旧的扁平 `config.json` 在启动时自动生成 `models:[{id:"default",...}]` 与 `active_model_id:"default"`；`secrets/api_key` 复制为 `secrets/models/default.key`；之后清空/删除该模型 Key 不会被旧文件回填。
+- 校验：模型 ID 限 `[A-Za-z0-9_-]{1,64}` 且唯一；`base_url` 必须 http(s) 且无空白；`context_window` 4096~2000000；`max_tokens` 256~131072；最多 64 个模型。
 
 `--dev` 仅允许配合 `--tcp 127.0.0.1:<port>`，跳过 `X-Trim-*` 与 Origin 校验用于本地联调；正式运行不带 `--dev/--tcp`，只监听 Unix Socket。
 
@@ -106,7 +116,7 @@ bash scripts/build-fpk.sh \
 
 ### 首次使用
 
-1. 打开桌面「LingCode 编程助手」图标 → ⚙ 设置 → 选择模型预设 → 填写 API Key → **保存并测试**（后端拉起临时 Ling 子进程跑一次短 prompt 验证）。
+1. 打开桌面「LingCode 编程助手」图标 → ⚙ 设置 → 「模型」分区管理模型（左侧列表切换编辑/新增/删除，右侧独立配置端点、模型 ID、API Key、上下文/最大输出）→ **保存并测试**（后端用该模型自己的配置拉起临时 Ling 子进程跑一次短 prompt 验证）。顶栏模型胶囊可快速切换当前模型。
 2. 默认权限为「关闭模式」；需要审批时在顶栏切到 自动 / 智能 / 严格。
 3. 高级规则在设置抽屉底部折叠区，仅自动/智能/严格模式生效。
 

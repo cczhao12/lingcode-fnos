@@ -6,6 +6,55 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 pub const ALLOW_OPTION: &str = "允许一次";
+pub const LEGACY_MODEL_ID: &str = "default";
+
+/// One saved model profile. Each profile owns its endpoint, model id, context/max tokens
+/// and its own API key (stored separately under `secrets/models/<id>.key`, never here).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ModelProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_preset")]
+    pub provider_preset: String,
+    #[serde(default = "default_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_context_window")]
+    pub context_window: u32,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+}
+
+impl Default for ModelProfile {
+    fn default() -> Self {
+        let model = default_model();
+        ModelProfile {
+            id: LEGACY_MODEL_ID.into(),
+            name: model.clone(),
+            provider_preset: default_preset(),
+            base_url: default_base_url(),
+            model,
+            context_window: default_context_window(),
+            max_tokens: default_max_tokens(),
+        }
+    }
+}
+
+impl ModelProfile {
+    pub fn display_name(&self) -> &str {
+        let n = self.name.trim();
+        if !n.is_empty() {
+            n
+        } else if !self.model.trim().is_empty() {
+            self.model.trim()
+        } else {
+            self.id.trim()
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -31,6 +80,13 @@ pub struct Config {
     pub max_tokens: u32,
     #[serde(default = "default_idle_timeout_min")]
     pub idle_timeout_min: u64,
+    /// Multi-model registry. The legacy scalar fields above always mirror the active model
+    /// (`provider_preset` / `base_url` / `model` / `context_window` / `max_tokens`) so old
+    /// clients and existing config.json files keep working.
+    #[serde(default)]
+    pub models: Vec<ModelProfile>,
+    #[serde(default)]
+    pub active_model_id: String,
 }
 
 fn default_preset() -> String {
@@ -69,20 +125,204 @@ fn default_idle_timeout_min() -> u64 {
 
 impl Default for Config {
     fn default() -> Self {
+        let profile = ModelProfile::default();
         Config {
-            provider_preset: default_preset(),
-            base_url: default_base_url(),
-            model: default_model(),
+            provider_preset: profile.provider_preset.clone(),
+            base_url: profile.base_url.clone(),
+            model: profile.model.clone(),
             workspace_root: default_workspace_root(),
             chown_target: default_chown_target(),
             memory_gib: default_memory_gib(),
             cpu_cores: default_cpu_cores(),
             approval_timeout_sec: default_approval_timeout(),
-            context_window: default_context_window(),
-            max_tokens: default_max_tokens(),
+            context_window: profile.context_window,
+            max_tokens: profile.max_tokens,
             idle_timeout_min: default_idle_timeout_min(),
+            active_model_id: profile.id.clone(),
+            models: vec![profile],
         }
     }
+}
+
+impl Config {
+    pub fn active_model(&self) -> Option<&ModelProfile> {
+        self.models
+            .iter()
+            .find(|m| m.id == self.active_model_id)
+            .or_else(|| self.models.first())
+    }
+}
+
+pub fn validate_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn validate_base_url(base_url: &str) -> Result<(), String> {
+    let base = base_url.trim();
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err("API 地址必须以 http:// 或 https:// 开头".into());
+    }
+    if base.chars().any(|ch| ch.is_whitespace()) {
+        return Err("API 地址不能包含空白字符".into());
+    }
+    if base.len() > 2048 {
+        return Err("API 地址过长（上限 2048 字符）".into());
+    }
+    Ok(())
+}
+
+pub fn validate_model_profile(m: &ModelProfile) -> Result<(), String> {
+    if !validate_model_id(m.id.trim()) {
+        return Err("模型配置 ID 只能包含字母、数字、-、_，长度 1~64".into());
+    }
+    let label = m.display_name().to_string();
+    let label = if label.is_empty() { m.id.clone() } else { label };
+    if m.name.chars().count() > 100 {
+        return Err("模型名称不能超过 100 字符".into());
+    }
+    if m.provider_preset.trim().is_empty() || m.provider_preset.chars().count() > 64 {
+        return Err(format!("模型「{label}」的服务商预设不能为空且不超过 64 字符"));
+    }
+    validate_base_url(&m.base_url).map_err(|e| format!("模型「{label}」：{e}"))?;
+    let model = m.model.trim();
+    if model.is_empty() || model.len() > 200 {
+        return Err(format!("模型「{label}」的模型 ID 不能为空且不超过 200 字符"));
+    }
+    if !(4096..=2_000_000).contains(&m.context_window) {
+        return Err(format!("模型「{label}」的上下文窗口需在 4096 ~ 2000000 之间"));
+    }
+    if !(256..=131072).contains(&m.max_tokens) {
+        return Err(format!("模型「{label}」的最大输出 tokens 需在 256 ~ 131072 之间"));
+    }
+    Ok(())
+}
+
+/// Copy the active model's fields onto the legacy top-level scalars (backward compatibility).
+pub fn sync_active_mirror(c: &mut Config) -> bool {
+    let Some(a) = c.models.iter().find(|m| m.id == c.active_model_id).cloned() else {
+        return false;
+    };
+    let mut changed = false;
+    if c.provider_preset != a.provider_preset {
+        c.provider_preset = a.provider_preset;
+        changed = true;
+    }
+    if c.base_url != a.base_url {
+        c.base_url = a.base_url;
+        changed = true;
+    }
+    if c.model != a.model {
+        c.model = a.model;
+        changed = true;
+    }
+    if c.context_window != a.context_window {
+        c.context_window = a.context_window;
+        changed = true;
+    }
+    if c.max_tokens != a.max_tokens {
+        c.max_tokens = a.max_tokens;
+        changed = true;
+    }
+    changed
+}
+
+/// Migrate legacy flat config (`provider_preset`/`base_url`/`model`/...) into `models`,
+/// repair IDs/active selection for persisted files and sync the legacy mirror.
+/// Returns true when anything changed and should be persisted.
+pub fn normalize_config(c: &mut Config) -> bool {
+    let mut changed = false;
+    if c.models.is_empty() {
+        let model = c.model.trim().to_string();
+        let mut preset = c.provider_preset.trim().to_string();
+        if preset.is_empty() {
+            preset = "custom".into();
+        }
+        let name = if model.is_empty() {
+            "默认模型".to_string()
+        } else {
+            model.clone()
+        };
+        c.models.push(ModelProfile {
+            id: LEGACY_MODEL_ID.to_string(),
+            name,
+            provider_preset: preset,
+            base_url: c.base_url.trim().to_string(),
+            model,
+            context_window: c.context_window,
+            max_tokens: c.max_tokens,
+        });
+        changed = true;
+    }
+    let mut used: HashSet<String> = HashSet::new();
+    for i in 0..c.models.len() {
+        let m = &mut c.models[i];
+        let before = (
+            m.id.clone(),
+            m.name.clone(),
+            m.provider_preset.clone(),
+            m.base_url.clone(),
+            m.model.clone(),
+            m.context_window,
+            m.max_tokens,
+        );
+        m.id = m.id.trim().to_string();
+        m.name = m.name.trim().to_string();
+        m.provider_preset = m.provider_preset.trim().to_string();
+        m.base_url = m.base_url.trim().to_string();
+        m.model = m.model.trim().to_string();
+        if !validate_model_id(&m.id) || used.contains(&m.id) {
+            let base = if m.id.is_empty() || !validate_model_id(&m.id) {
+                format!("model-{}", i + 1)
+            } else {
+                format!("{}-{}", m.id, i + 1)
+            };
+            let mut cand = base;
+            let mut n = i + 2;
+            while used.contains(&cand) {
+                cand = format!("model-{n}");
+                n += 1;
+            }
+            m.id = cand;
+        }
+        used.insert(m.id.clone());
+        if m.provider_preset.is_empty() {
+            m.provider_preset = "custom".into();
+        }
+        if m.name.is_empty() {
+            m.name = if m.model.is_empty() {
+                m.id.clone()
+            } else {
+                m.model.clone()
+            };
+        }
+        let after = (
+            m.id.clone(),
+            m.name.clone(),
+            m.provider_preset.clone(),
+            m.base_url.clone(),
+            m.model.clone(),
+            m.context_window,
+            m.max_tokens,
+        );
+        if before != after {
+            changed = true;
+        }
+    }
+    if !c.models.iter().any(|m| m.id == c.active_model_id) {
+        let first = c.models.first().map(|m| m.id.clone()).unwrap_or_default();
+        if c.active_model_id != first {
+            c.active_model_id = first;
+            changed = true;
+        }
+    }
+    if sync_active_mirror(c) {
+        changed = true;
+    }
+    changed
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -309,13 +549,8 @@ pub fn validate_rules(r: &RulesFile) -> Result<(), String> {
 }
 
 pub fn validate_config(c: &Config) -> Result<(), String> {
-    let base = c.base_url.trim();
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return Err("API 地址必须以 http:// 或 https:// 开头".into());
-    }
-    if base.chars().any(|ch| ch.is_whitespace()) {
-        return Err("API 地址不能包含空白字符".into());
-    }
+    // Legacy mirror fields must stay valid too (old clients read them).
+    validate_base_url(&c.base_url)?;
     if c.model.trim().is_empty() || c.model.trim().len() > 200 {
         return Err("模型 ID 不能为空且不超过 200 字符".into());
     }
@@ -324,6 +559,25 @@ pub fn validate_config(c: &Config) -> Result<(), String> {
     }
     if !(256..=131072).contains(&c.max_tokens) {
         return Err("最大输出 tokens 需在 256 ~ 131072 之间".into());
+    }
+    if c.models.is_empty() {
+        return Err("至少需要配置一个模型".into());
+    }
+    if c.models.len() > 64 {
+        return Err("模型数量不能超过 64 个".into());
+    }
+    let mut ids = HashSet::new();
+    for m in &c.models {
+        validate_model_profile(m)?;
+        if !ids.insert(m.id.clone()) {
+            return Err(format!("模型配置 ID 重复：{}", m.id));
+        }
+    }
+    if c.active_model_id.trim().is_empty() {
+        return Err("未选择当前模型".into());
+    }
+    if !ids.contains(&c.active_model_id) {
+        return Err(format!("当前模型不存在：{}", c.active_model_id));
     }
     if !(0.25..=64.0).contains(&c.memory_gib) {
         return Err("内存限额需在 0.25 ~ 64 GiB 之间".into());
@@ -525,6 +779,12 @@ pub fn secrets_dir(var: &Path) -> PathBuf {
 pub fn api_key_path(var: &Path) -> PathBuf {
     secrets_dir(var).join("api_key")
 }
+pub fn models_secrets_dir(var: &Path) -> PathBuf {
+    secrets_dir(var).join("models")
+}
+pub fn model_key_path(var: &Path, id: &str) -> PathBuf {
+    models_secrets_dir(var).join(format!("{id}.key"))
+}
 pub fn mode_path(var: &Path) -> PathBuf {
     var.join("permission-mode")
 }
@@ -540,12 +800,20 @@ pub fn load_or_init_config(var: &Path) -> Config {
     if let Ok(raw) = fs::read_to_string(&p) {
         match serde_json::from_str::<Config>(&raw) {
             Ok(mut c) => {
-                // Fill missing optional pieces with defaults already handled by serde.
-                if c.provider_preset.is_empty() {
-                    c.provider_preset = default_preset();
-                }
-                if validate_config(&c).is_ok() {
-                    return c;
+                let changed = normalize_config(&mut c);
+                match validate_config(&c) {
+                    Ok(()) => {
+                        if changed {
+                            if let Err(e) = save_config(var, &c) {
+                                eprintln!("[config] 迁移后写入 config.json 失败：{e}");
+                            } else {
+                                eprintln!("[config] 已将配置迁移/规范化为多模型结构");
+                            }
+                        }
+                        migrate_legacy_model_key(var);
+                        return c;
+                    }
+                    Err(e) => eprintln!("[config] config.json 校验失败，使用默认配置：{e}"),
                 }
             }
             Err(e) => eprintln!("[config] config.json 解析失败，使用默认配置：{e}"),
@@ -553,6 +821,7 @@ pub fn load_or_init_config(var: &Path) -> Config {
     }
     let c = Config::default();
     let _ = save_config(var, &c);
+    migrate_legacy_model_key(var);
     c
 }
 
@@ -561,6 +830,7 @@ pub fn save_config(var: &Path, c: &Config) -> Result<(), String> {
     atomic_write(&config_path(var), &data, 0o600).map_err(|e| format!("写入 config.json 失败：{e}"))
 }
 
+/// Legacy single-key path (kept for backward compatibility / rollback).
 pub fn load_api_key(var: &Path) -> Option<String> {
     fs::read_to_string(api_key_path(var))
         .ok()
@@ -568,6 +838,84 @@ pub fn load_api_key(var: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Load one model's own API key. The legacy `secrets/api_key` is only ever used as a
+/// one-time migration source for the default migrated profile (`id == "default"`); once
+/// migrated (marker file present), clearing or deleting that model's key can never
+/// resurrect the legacy key, and other models never read it.
+pub fn load_model_key(var: &Path, id: &str) -> Option<String> {
+    if !validate_model_id(id) {
+        return None;
+    }
+    if let Ok(s) = fs::read_to_string(model_key_path(var, id)) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if id == LEGACY_MODEL_ID && !legacy_key_migrated(var) {
+        if let Some(k) = load_api_key(var) {
+            if save_model_key(var, id, &k).is_ok() {
+                let _ = atomic_write(&legacy_key_marker(var), b"1\n", 0o600);
+            }
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn legacy_key_marker(var: &Path) -> PathBuf {
+    secrets_dir(var).join(".legacy_key_migrated")
+}
+
+fn legacy_key_migrated(var: &Path) -> bool {
+    legacy_key_marker(var).exists()
+}
+
+pub fn save_model_key(var: &Path, id: &str, key: &str) -> Result<(), String> {
+    if !validate_model_id(id) {
+        return Err("模型配置 ID 不合法，无法保存 API Key".into());
+    }
+    let dir = models_secrets_dir(var);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建模型密钥目录失败：{e}"))?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let p = model_key_path(var, id);
+    if key.trim().is_empty() {
+        let _ = fs::remove_file(&p);
+        return Ok(());
+    }
+    atomic_write(&p, key.trim().as_bytes(), 0o600)
+        .map_err(|e| format!("写入模型 API Key 文件失败：{e}"))
+}
+
+pub fn delete_model_key(var: &Path, id: &str) {
+    if !validate_model_id(id) {
+        return;
+    }
+    let _ = fs::remove_file(model_key_path(var, id));
+    if id == LEGACY_MODEL_ID {
+        let _ = fs::remove_file(api_key_path(var));
+    }
+}
+
+/// On startup, copy an existing legacy `secrets/api_key` into the migrated default
+/// profile's own key file. Never overwrites an existing per-model key.
+pub fn migrate_legacy_model_key(var: &Path) {
+    if legacy_key_migrated(var) {
+        return;
+    }
+    let dst = model_key_path(var, LEGACY_MODEL_ID);
+    if dst.exists() {
+        let _ = atomic_write(&legacy_key_marker(var), b"1\n", 0o600);
+        return;
+    }
+    if let Some(k) = load_api_key(var) {
+        if save_model_key(var, LEGACY_MODEL_ID, &k).is_ok() {
+            let _ = atomic_write(&legacy_key_marker(var), b"1\n", 0o600);
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn save_api_key(var: &Path, key: &str) -> Result<(), String> {
     let dir = secrets_dir(var);
     fs::create_dir_all(&dir).map_err(|e| format!("创建 secrets 目录失败：{e}"))?;
@@ -787,5 +1135,93 @@ mod tests {
     fn lexical_normalize() {
         assert_eq!(normalize_lexical("/a/b/../c/./d"), PathBuf::from("/a/c/d"));
         assert_eq!(normalize_lexical("/"), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn legacy_config_migrates_to_single_model() {
+        let mut c = Config::default();
+        c.models.clear();
+        c.active_model_id.clear();
+        c.provider_preset = "modelscope".into();
+        c.base_url = "https://api-inference.modelscope.cn/v1".into();
+        c.model = "deepseek-ai/DeepSeek-V4.1-Flash-1214".into();
+        c.context_window = 100000;
+        c.max_tokens = 10000;
+        assert!(normalize_config(&mut c));
+        assert_eq!(c.models.len(), 1);
+        assert_eq!(c.models[0].id, LEGACY_MODEL_ID);
+        assert_eq!(c.active_model_id, LEGACY_MODEL_ID);
+        assert_eq!(c.models[0].base_url, c.base_url);
+        assert_eq!(c.models[0].model, c.model);
+        assert_eq!(c.models[0].context_window, 100000);
+        assert_eq!(c.models[0].max_tokens, 10000);
+        assert!(validate_config(&c).is_ok());
+    }
+
+    #[test]
+    fn multi_model_validation_and_active_repair() {
+        let mut c = Config::default();
+        let mut b = c.models[0].clone();
+        b.id = "scnet-fast".into();
+        b.name = "SCNet Fast".into();
+        b.model = "GLM-5.3-Flash".into();
+        b.context_window = 64000;
+        b.max_tokens = 4096;
+        c.models.push(b);
+        assert!(validate_config(&c).is_ok());
+        // Same provider (scnet/base_url) with two different models is allowed.
+        assert_eq!(c.models.iter().filter(|m| m.provider_preset == "scnet").count(), 2);
+        // Unknown active id is repaired to the first model on normalize.
+        c.active_model_id = "missing".into();
+        assert!(validate_config(&c).is_err());
+        assert!(normalize_config(&mut c));
+        assert_eq!(c.active_model_id, LEGACY_MODEL_ID);
+        assert!(validate_config(&c).is_ok());
+    }
+
+    #[test]
+    fn model_profile_validation_cases() {
+        let mut m = ModelProfile::default();
+        assert!(validate_model_profile(&m).is_ok());
+        m.id = "../evil".into();
+        assert!(validate_model_profile(&m).is_err());
+        let mut bad = ModelProfile::default();
+        bad.base_url = "ftp://x".into();
+        assert!(validate_model_profile(&bad).is_err());
+        let mut bad = ModelProfile::default();
+        bad.model = "".into();
+        assert!(validate_model_profile(&bad).is_err());
+        let mut bad = ModelProfile::default();
+        bad.context_window = 1024;
+        assert!(validate_model_profile(&bad).is_err());
+        let mut bad = ModelProfile::default();
+        bad.max_tokens = 999999;
+        assert!(validate_model_profile(&bad).is_err());
+        let mut c = Config::default();
+        let mut dup = c.models[0].clone();
+        dup.model = "GLM-5.3-Flash".into();
+        c.models.push(dup);
+        assert!(validate_config(&c).is_err(), "duplicate model ids must be rejected");
+    }
+
+    #[test]
+    fn per_model_keys_are_isolated_and_legacy_migrates() {
+        let dir = std::env::temp_dir().join(format!("ling-key-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&dir);
+        save_api_key(&dir, "legacy-key-123").unwrap();
+        migrate_legacy_model_key(&dir);
+        assert_eq!(load_model_key(&dir, LEGACY_MODEL_ID).as_deref(), Some("legacy-key-123"));
+        assert_eq!(load_model_key(&dir, "other-model"), None);
+        save_model_key(&dir, "other-model", "other-key-456").unwrap();
+        assert_eq!(load_model_key(&dir, "other-model").as_deref(), Some("other-key-456"));
+        assert_eq!(load_model_key(&dir, LEGACY_MODEL_ID).as_deref(), Some("legacy-key-123"));
+        delete_model_key(&dir, "other-model");
+        assert_eq!(load_model_key(&dir, "other-model"), None);
+        assert_eq!(load_model_key(&dir, LEGACY_MODEL_ID).as_deref(), Some("legacy-key-123"));
+        // Clearing the default model's key after migration must not resurrect secrets/api_key.
+        save_model_key(&dir, LEGACY_MODEL_ID, "").unwrap();
+        migrate_legacy_model_key(&dir);
+        assert_eq!(load_model_key(&dir, LEGACY_MODEL_ID), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
