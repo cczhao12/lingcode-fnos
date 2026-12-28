@@ -1,7 +1,9 @@
 use crate::audit::{app_log, now_ms};
+use crate::backup;
 use crate::config::{self, ProviderConfig, ProviderModel, RulesFile};
 use crate::session::{self, Session};
 use crate::AppState;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxPath, Query, State};
 use axum::http::header::{self, HeaderValue};
@@ -75,6 +77,15 @@ fn api_and_static_routes() -> Router<Arc<AppState>> {
             "/api/sessions/{id}/attachments/{aid}",
             get(api_download_attachment).delete(api_delete_attachment),
         )
+        .route("/api/backups", get(api_list_backups).post(api_create_backup))
+        .route("/api/backups/export", get(api_export_backup))
+        .route(
+            "/api/backups/import",
+            post(api_import_backup)
+                .layer(DefaultBodyLimit::max(backup::MAX_IMPORT_BODY_BYTES)),
+        )
+        .route("/api/backups/{id}", axum::routing::delete(api_delete_backup))
+        .route("/api/backups/{id}/restore", post(api_restore_backup))
         .route("/api/ws", get(ws_handler))
         .fallback(static_handler)
 }
@@ -2657,6 +2668,252 @@ fn serve_index(app: &AppState) -> Response {
                 index_path.display()
             );
             (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response()
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Backups / snapshots (Stage 0 safety net)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct CreateSnapshotReq {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExportBackupQuery {
+    secrets: Option<String>,
+}
+
+async fn api_list_backups(State(app): State<Arc<AppState>>) -> Response {
+    let st = backup::schema_info(&app.var);
+    let snapshots = backup::list_snapshots(&app.var);
+    let history: Vec<_> = st.history.iter().rev().take(8).collect();
+    Json(json!({
+        "app_version": backup::APP_VERSION,
+        "schema_version": backup::SCHEMA_VERSION,
+        "data_schema_version": st.schema_version,
+        "data_app_version": st.app_version,
+        "schema_updated_at": st.updated_at,
+        "snapshot_limit": backup::SNAPSHOT_KEEP,
+        "history": history,
+        "snapshots": snapshots,
+    }))
+    .into_response()
+}
+
+async fn api_create_backup(
+    State(app): State<Arc<AppState>>,
+    Json(req): Json<CreateSnapshotReq>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    let label = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("手动快照");
+    let note = req.note.as_deref().unwrap_or("");
+    match backup::create_snapshot(&app.var, "manual", label, note) {
+        Ok(meta) => {
+            app.audit.write(
+                json!({
+                    "event": "backup_snapshot",
+                    "snapshot": meta.id,
+                    "label": meta.label,
+                    "files": meta.files.len(),
+                    "bytes": meta.total_bytes,
+                }),
+                None,
+            );
+            Json(json!({"ok": true, "snapshot": meta})).into_response()
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_backup(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    match backup::delete_snapshot(&app.var, &id) {
+        Ok(()) => {
+            app.audit.write(json!({"event": "backup_delete", "snapshot": id}), None);
+            Json(json!({"ok": true, "deleted": id})).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// 停止运行中的 Ling 会话、清空内存会话表，并从磁盘重新加载配置/规则/权限模式/会话。
+async fn reload_state_after_swap(app: &Arc<AppState>) -> Result<(), String> {
+    session::shutdown_all(app).await;
+    {
+        let mut map = app.sessions.lock().await;
+        map.clear();
+    }
+    let cfg = config::load_or_init_config(&app.var);
+    let _ = config::load_or_init_mode(&app.var);
+    let _ = config::load_or_init_rules(&app.var);
+    app.set_config(cfg);
+    app.config_epoch.fetch_add(1, Ordering::SeqCst);
+    session::load_sessions(app).await
+}
+
+async fn api_restore_backup(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let _guard = app.config_write.lock().await;
+    if let Err(e) = backup::validate_snapshot_for_restore(&app.var, &id) {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+    let pre = match backup::create_snapshot(
+        &app.var,
+        "pre-restore",
+        &format!("回滚前自动快照（目标 {id}）"),
+        "",
+    ) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("创建回滚前快照失败：{e}")),
+    };
+    let affected = { app.sessions.lock().await.len() };
+    session::shutdown_all(&app).await;
+    let restore_result: Result<backup::SnapshotMeta, String> = (|| {
+        let meta = backup::restore_snapshot_data(&app.var, &id)?;
+        backup::run_migrations(&app.var, meta.schema_version.min(backup::SCHEMA_VERSION))?;
+        backup::write_schema_state(
+            &app.var,
+            "restore",
+            meta.schema_version,
+            &meta.app_version,
+            &format!("回滚到快照 {id}"),
+        )?;
+        Ok(meta)
+    })();
+    let reload = reload_state_after_swap(&app).await;
+    match restore_result {
+        Ok(meta) => {
+            app.audit.write(
+                json!({"event": "backup_restore", "snapshot": id, "pre_snapshot": pre.id, "sessions_reset": affected}),
+                None,
+            );
+            Json(json!({
+                "ok": true,
+                "restored": meta,
+                "pre_snapshot": pre,
+                "sessions_reset": affected,
+                "reload_warning": reload.err(),
+                "note": "已回滚到快照并重新加载配置；运行中的会话已停止，会话列表按快照恢复，请刷新页面。",
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            app.audit.write(
+                json!({"event": "backup_restore_failed", "snapshot": id, "error": e, "pre_snapshot": pre.id}),
+                None,
+            );
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("回滚失败：{e}（回滚前状态已保存为快照 {}）", pre.id),
+            )
+        }
+    }
+}
+
+async fn api_export_backup(
+    State(app): State<Arc<AppState>>,
+    Query(q): Query<ExportBackupQuery>,
+) -> Response {
+    let include_secrets = matches!(q.secrets.as_deref(), Some("1") | Some("true") | Some("yes"));
+    match backup::build_export(&app.var, include_secrets) {
+        Ok((filename, bytes)) => {
+            let size = bytes.len();
+            app.audit.write(
+                json!({"event": "backup_export", "includes_secrets": include_secrets, "bytes": size, "filename": filename}),
+                None,
+            );
+            let mut resp = Response::new(axum::body::Body::from(bytes));
+            let h = resp.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-tar"));
+            h.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"lingcode-fnos-backup.tar\"")),
+            );
+            h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_import_backup(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+    let _guard = app.config_write.lock().await;
+    let parsed = match backup::parse_import(&body) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    let pre = match backup::create_snapshot(
+        &app.var,
+        "pre-import",
+        &format!(
+            "导入备份前自动快照（来源 {} schema v{}）",
+            backup::app_label(&parsed.from_app),
+            parsed.from_schema
+        ),
+        "",
+    ) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("创建导入前快照失败：{e}")),
+    };
+    let affected = { app.sessions.lock().await.len() };
+    session::shutdown_all(&app).await;
+    let apply_result = backup::apply_import(&app.var, &parsed);
+    let reload = reload_state_after_swap(&app).await;
+    match apply_result {
+        Ok(rep) => {
+            app.audit.write(
+                json!({
+                    "event": "backup_import",
+                    "files_written": rep.files_written,
+                    "includes_secrets": rep.includes_secrets,
+                    "from_schema": rep.from_schema,
+                    "from_app": rep.from_app,
+                    "pre_snapshot": pre.id,
+                }),
+                None,
+            );
+            Json(json!({
+                "ok": true,
+                "files_written": rep.files_written,
+                "includes_secrets": rep.includes_secrets,
+                "includes_sessions": rep.includes_sessions,
+                "from_schema": rep.from_schema,
+                "from_app": rep.from_app,
+                "pre_snapshot": pre,
+                "sessions_reset": affected,
+                "reload_warning": reload.err(),
+                "note": "备份已导入并重新加载配置；运行中的会话已停止，请刷新页面。",
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            app.audit.write(
+                json!({"event": "backup_import_failed", "error": e, "pre_snapshot": pre.id}),
+                None,
+            );
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("导入失败：{e}（导入前状态已保存为快照 {}）", pre.id),
+            )
         }
     }
 }

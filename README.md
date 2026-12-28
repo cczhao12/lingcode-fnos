@@ -14,6 +14,7 @@
 - **多格式附件**：任务输入框统一通过「添加附件」（点击选择 / `Ctrl+V` 粘贴 / 拖入页面）添加文件，覆盖文档（pdf/doc/docx/odt/rtf/epub）、表格（xls/xlsx/ods/csv/tsv）、演示文稿（ppt/pptx/odp）、文本与代码（txt/md/json/yaml/xml/html/css/js/ts/py/go/rs/c/cpp/java/sh/sql/Makefile 等）、常见图片（png/jpg/webp/gif/bmp/svg/avif/heic 等）、音频（mp3/wav/flac/aac/ogg/m4a/opus 等）、视频（mp4/mov/webm/mkv/avi 等）、压缩包（zip/tar/gz/7z/rar/zst 等）以及未知类型文件（归类为「文件」）。单个文件上限 50 MB，单条消息最多 8 个文件（每会话上限 200 个 / 500 MB）。选择后立即上传并显示状态（上传中百分比 / 已就绪 / 失败可重试 / 可移除）；发送时后端校验附件归属与路径并生成 `[附件清单]` 清单块追加到用户消息，告知 Ling 各文件的服务器绝对路径供工具读取处理，UI 解析清单渲染为附件卡片（名称、类别、大小、下载、文本/代码可在线预览；不可预览格式明确标注「不可预览」并提示将作为文件附件提交给模型）。文件保存于 `var/uploads/<session>/<id>__<name>`（文件与元数据 0600、目录 0700），通过 `/api/sessions/<sid>/attachments` 上传、`/api/sessions/<sid>/attachments/<aid>` 下载/删除，下载统一 `application/octet-stream` + `nosniff` + `attachment`；会话删除时自动清理。拒绝可执行程序扩展名（exe/dll/msi/so/dylib 等）与伪装成普通文件的 PE/ELF/Mach-O 魔数内容、空文件与非法 Base64；文件名清洗防路径穿越。
 - **图片附件（保留）**：图片仍走原内联视觉链路——`Ctrl+V` 粘贴图片、拖入或通过附件按钮选择图片后显示缩略图（最多 4 张），PNG/JPEG/WebP/GIF 且约 5MB 以内直接提交；超过约 5MB 或 BMP/AVIF/SVG 等由浏览器自动降采样压缩为 PNG/JPEG 后作为 Ling prompt 的 `images` 提交，并在对话中展示图片缩略图（HEIC 等浏览器不可解码格式转入文件附件）。
 - **任务输入**：任务对话框支持图片附件、`Enter` 发送、`Shift+Enter` 换行、运行中 `steer` 插话或 `followUp` 排队。
+- **数据安全网（v0.1.1 / schema v2）**：数据目录写入 `schema.json` 记录数据结构版本与升级历史；启动时若发现旧版本/旧 schema，先在 `backups/snapshots/` 自动创建**升级前快照**（配置、服务商 Key、规则、权限模式、会话列表与会话历史）再执行幂等迁移，迁移后校验失败或需要回退时可一键回滚。设置 →「备份与恢复」支持手动快照（保留最近 12 个）、回滚（回滚前自动保存当前状态）、删除、导出/导入标准 `.tar` 备份（可选是否包含 API Key；不含 Key 的备份导入时不覆盖现有 Key；导入前自动快照；校验失败不改动任何数据）。另有离线 CLI：`lingcode-fnos-server --var <数据目录> --snapshot "<名称>"` / `--restore <快照ID>`。
 - **安全边界**：正式模式只监听 `${TRIM_APPDEST}/app.sock`（权限 0666 供网关连接）；所有请求必须带 `X-Trim-Userid` 且 `X-Trim-Isadmin: true`（仅管理员）；WebSocket 校验同源 `Origin`。
 
 ## 仓库结构
@@ -29,6 +30,7 @@ lingcode-fnos/
 │   ├── session.rs                     # Ling 子进程、RPC 解析、审批桥、chown、空闲回收
 │   ├── routes.rs                      # REST、WebSocket、静态托管、鉴权/Origin 中间件
 │   ├── cgroup.rs                      # cgroup v2 限额
+│   ├── backup.rs                      # schema 版本/迁移框架、快照、tar 备份导出导入
 │   └── audit.rs                       # 审计日志与脱敏
 ├── extensions/permission-gate/index.ts # Ling 扩展：注册 fnos-custom provider + 权限门
 ├── web/                               # Vue 3 + Vite + TypeScript + markdown-it
@@ -48,6 +50,8 @@ lingcode-fnos/
 | `rules.json` | 规则与白名单（默认 6 条精简内置规则：`rm -rf`、写系统路径、`.ssh`、下载管道执行、改系统目录权限、磁盘破坏操作） |
 | `sessions.json`、`sessions/` | 会话元数据；Ling 原生 session JSONL（`<ISO时间>_<uuid>.jsonl`） |
 | `ling-home/`、`ling-agent/` | 隔离的 `HOME` 与 `LINGCODE_CODING_AGENT_DIR`（不污染 `/root/.lingcode`） |
+| `schema.json` | 数据结构版本（当前 `schema_version: 2`）、应用版本与升级/回滚/导入历史（0600） |
+| `backups/snapshots/<id>/` | 快照：`meta.json` + `data/`（配置、规则、权限模式、会话元数据与会话历史、`secrets/`，目录 0700 / 文件 0600；最多保留 12 个，自动清理最旧） |
 | `logs/audit.log`、`logs/app.log`、`logs/ling-*.log` | 审计 / 后端 / Ling stderr |
 
 ## 本机 Windows 纯交叉编译（无 WSL/Docker/MinGW）
@@ -98,6 +102,23 @@ cargo test --target x86_64-unknown-linux-musl --no-run
 - 校验：服务商/模型配置 ID 限 `[A-Za-z0-9_-]{1,64}` 且唯一；`base_url` 必须 http(s)、无空白、忽略末尾 `/` 后不可重复；实际模型 ID 全局唯一（同一模型只能对应一个链接和一个 API）；`context_window` 4096~2000000；`max_tokens` 256~131072；最多 32 个服务商 / 64 个模型；每个服务商至少保留一个模型。
 - 全新安装不预置任何占位服务商或默认模型，需在设置中添加真实服务商与模型。
 
+### 数据安全网（schema / 快照 / 备份，v0.1.1）
+
+- 启动流程：`backup::prepare_data_dir` 读取 `var/schema.json`；首次安装直接写入当前 `schema_version: 2`；0.1.0 及更早的数据目录（无 `schema.json`）会先自动创建 `pre-upgrade` 快照，再按版本顺序执行幂等迁移（v0→v1 旧配置迁移为 `providers[]`，v1→v2 归一化 config/rules/sessions），最后更新 `schema.json` 历史；同版本重启不会重复快照或迁移；若数据目录 schema 高于当前支持版本则仅告警跳过迁移。
+- 快照接口：
+  - `GET /api/backups`：返回 `app_version`、`schema_version`、`data_schema_version`、`data_app_version`、`history`（最近 8 条升级/回滚/导入记录）与 `snapshots`（`id/kind/label/note/created_at/app_version/schema_version/files/total_bytes`）。`kind` 取值：`pre-upgrade`（升级前自动）、`manual`（手动/CLI）、`pre-restore`（回滚前自动）、`pre-import`（导入前自动）。
+  - `POST /api/backups`：`{ "label": "可选", "note": "可选" }` 创建手动快照。
+  - `POST /api/backups/<id>/restore`：先自动保存 `pre-restore` 快照，再停止运行中会话并按快照恢复配置/Key/规则/权限模式/会话列表/会话历史，随后重新加载内存状态（`config_epoch` 递增）；若恢复的是旧 schema 快照会自动重新迁移到当前 schema。
+  - `DELETE /api/backups/<id>`：删除快照。
+- 备份接口：
+  - `GET /api/backups/export[?secrets=1]`：下载标准 USTAR `.tar`（`Content-Type: application/x-tar`、`Content-Disposition: attachment`、`nosniff` + `no-store`）。默认**不含 API Key**；`secrets=1` 时包含 `secrets/providers/<id>.key` 等密钥文件，文件名带 `-with-secrets`。归档含 `manifest.json`（`format=lingcode-fnos-backup`、`format_version=1`、`app_version`、`schema_version`、`includes_secrets`、`includes_sessions`、文件清单）以及 `config.json`、`rules.json`、`permission-mode`、`sessions.json`、`sessions/*.jsonl`。
+  - `POST /api/backups/import`：请求体为 `.tar` 原始字节（上限 128 MiB）。先完整校验（tar 校验和、路径白名单、拒绝软/硬链接与 `..`/绝对路径、拒绝高于当前版本的 schema、`config.json`/`rules.json`/`permission-mode`/`sessions.json` 内容校验；`secrets/` 与 `includes_secrets:true` 必须一致），校验失败返回 400 且不改动任何数据；通过后自动创建 `pre-import` 快照，再替换配置/规则/权限模式/会话列表与会话历史（备份含 Key 时替换 `secrets/`，不含 Key 时保留现有 Key），最后重新加载状态。
+- 离线 CLI（不启动服务，适合升级脚本与故障恢复）：
+  - `lingcode-fnos-server --var <数据目录> --snapshot "<名称>"`：创建手动快照并打印快照 ID。
+  - `lingcode-fnos-server --var <数据目录> --restore <快照ID>`：离线回滚（先自动保存回滚前快照）；服务运行中执行后需重启服务。
+  - 升级脚本 `packaging/cmd/upgrade_init` 会在停止旧进程前调用 `--snapshot`（旧版本二进制不支持时自动忽略）。
+- 审计：快照创建/删除、回滚、导出（含是否含密钥标记）、导入均写入 `logs/audit.log`（`event: backup_snapshot|backup_delete|backup_restore|backup_export|backup_import` 等），不记录密钥明文。
+
 `--dev` 仅允许配合 `--tcp 127.0.0.1:<port>`，跳过 `X-Trim-*` 与 Origin 校验用于本地联调；正式运行不带 `--dev/--tcp`，只监听 Unix Socket。
 
 ## 打 fpk
@@ -117,7 +138,7 @@ bash scripts/build-fpk.sh \
   --ling-dir <解压出的 lingcode 目录> \
   --web-dir web/dist \
   --fnpack /usr/local/bin/fnpack
-# 输出：dist/lingcode-fnos_0.1.0_x86.fpk 与 dist/SHA256SUMS.txt
+# 输出：dist/lingcode-fnos_0.1.1_x86.fpk 与 dist/SHA256SUMS.txt
 ```
 
 3. 在 fnOS 应用中心网页手动选择 `.fpk` 安装（未签名，`--nosign`，供本地/测试安装）。

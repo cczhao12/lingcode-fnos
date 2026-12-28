@@ -5032,3 +5032,256 @@ label.composer-attach-btn:focus-visible {
     max-height: 90dvh;
   }
 }
+
+/* ==========================================================================
+   Stage 0 · 备份与恢复（快照 / 回滚 / 导出导入）
+   ========================================================================== */
+
+.backup-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.backup-meta-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: #fff;
+  box-shadow: var(--shadow-xs);
+}
+
+.backup-meta-ico {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--brand-50);
+  color: var(--brand);
+}
+
+.backup-meta-card > div {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.backup-meta-card small {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.backup-meta-card strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.backup-history-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line-soft);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.backup-history-line .icon {
+  margin-top: 2px;
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+.backup-history-line .sep {
+  margin: 0 4px;
+  color: var(--text-3);
+}
+
+.backup-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: var(--shadow-xs);
+  min-width: 0;
+  margin-bottom: 12px;
+}
+
+.backup-card .form-card {
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+}
+
+.snap-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.snap-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fbfcfe;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.snap-kind {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: var(--text-2);
+  background: var(--bg-hover);
+  border: 1px solid var(--line);
+}
+
+.snap-kind.kind-pre-upgrade {
+  color: var(--warn-ink);
+  background: var(--warn-bg);
+  border-color: var(--warn-line);
+}
+
+.snap-kind.kind-manual {
+  color: var(--brand-ink);
+  background: var(--brand-50);
+  border-color: var(--brand-200);
+}
+
+.snap-kind.kind-pre-restore,
+.snap-kind.kind-pre-import {
+  color: #334155;
+  background: #f1f5f9;
+  border-color: var(--line-strong);
+}
+
+.snap-main {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.snap-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.snap-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.snap-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.snap-note {
+  font-size: 11.5px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.snap-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.backup-io-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.backup-io-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: #fbfcfe;
+  min-width: 0;
+}
+
+.backup-io-box h5 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.backup-io-box p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.backup-io-box code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: var(--bg-hover);
+}
+
+.backup-io-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+@media (max-width: 900px) {
+  .backup-meta-grid {
+    grid-template-columns: 1fr;
+  }
+  .backup-io-grid {
+    grid-template-columns: 1fr;
+  }
+}

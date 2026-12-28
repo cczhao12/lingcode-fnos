@@ -1,7 +1,13 @@
 #!/bin/bash
-### 升级前：停止旧进程（数据目录 var 保持不变，配置、Key、会话与规则保留）
-DIR=$(cd "$(dirname "$0")" && pwd)
-if [ -x "${DIR}/main" ]; then
-    "${DIR}/main" stop >> "${TRIM_PKGVAR}/info.log" 2>&1 || true
+### 升级前：先用现有二进制创建一份离线快照（安全网），再停止旧进程（数据目录 var 保持不变，配置、Key、会话与规则保留）
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+APP_ROOT=$(cd "${SCRIPT_DIR}/.." && pwd)
+DEST="${TRIM_APPDEST:-${APP_ROOT}/target}"
+VAR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+if [ -x "${DEST}/bin/lingcode-fnos-server" ] && [ -d "${VAR}" ]; then
+    "${DEST}/bin/lingcode-fnos-server" --dest "${DEST}" --var "${VAR}" --snapshot "升级脚本自动快照（升级前）" >> "${VAR}/info.log" 2>&1 || true
+fi
+if [ -x "${SCRIPT_DIR}/main" ]; then
+    "${SCRIPT_DIR}/main" stop >> "${TRIM_PKGVAR}/info.log" 2>&1 || true
 fi
 exit 0

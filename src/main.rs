@@ -1,5 +1,6 @@
 mod attachments;
 mod audit;
+mod backup;
 mod cgroup;
 mod config;
 mod routes;
@@ -111,6 +112,8 @@ struct Cli {
     tcp: Option<String>,
     base_path: Option<String>,
     dev: bool,
+    snapshot: Option<String>,
+    restore: Option<String>,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -125,6 +128,8 @@ fn parse_cli() -> Result<Cli, String> {
         tcp: None,
         base_path: None,
         dev: false,
+        snapshot: None,
+        restore: None,
     };
     let mut var_arg: Option<PathBuf> = None;
     while let Some(a) = args.next() {
@@ -139,8 +144,12 @@ fn parse_cli() -> Result<Cli, String> {
             "--tcp" => cli.tcp = Some(need("--tcp")?),
             "--base-path" => cli.base_path = Some(need("--base-path")?),
             "--dev" => cli.dev = true,
+            "--snapshot" => cli.snapshot = Some(need("--snapshot")?),
+            "--restore" => cli.restore = Some(need("--restore")?),
             "--help" | "-h" => {
                 println!("lingcode-fnos-server [--dest DIR] [--var DIR] [--www DIR] [--socket PATH | --tcp 127.0.0.1:PORT] [--base-path /app/name] [--dev]");
+                println!("  --snapshot <label>   离线创建手动数据快照，成功时打印快照 ID 后退出");
+                println!("  --restore <id>       离线回滚到指定快照（先自动保存回滚前快照）后退出");
                 std::process::exit(0);
             }
             other => return Err(format!("未知参数：{other}")),
@@ -271,6 +280,45 @@ async fn main() {
     };
     let _ = fs::create_dir_all(&var);
 
+    // 离线运维模式：不启动服务，只操作数据目录（升级脚本 / 故障恢复使用）。
+    if let Some(label) = &cli.snapshot {
+        let label = if label.trim().is_empty() { "手动快照（CLI）" } else { label.as_str() };
+        match backup::create_snapshot(&var, "manual", label, "由 CLI --snapshot 创建") {
+            Ok(m) => {
+                println!("{}", m.id);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("创建快照失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(id) = &cli.restore {
+        match backup::restore_snapshot(&var, id) {
+            Ok(r) => {
+                println!(
+                    "已回滚到快照 {}（回滚前状态已保存为 {}）；如服务正在运行请重启服务",
+                    r.restored.id, r.pre_snapshot.id
+                );
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("回滚失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 安全网：首次安装写 schema；旧版本/旧 schema 先自动创建升级前快照再迁移。
+    let prep = match backup::prepare_data_dir(&var) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("[backup] 数据目录升级前检查失败（继续启动，未创建升级前快照）：{e}");
+            None
+        }
+    };
+
     let www = cli.www.clone().unwrap_or_else(|| dest.join("www"));
     let runtime_dir = dest.join("runtime/lingcode");
     let base_path_raw = match &cli.base_path {
@@ -318,6 +366,35 @@ async fn main() {
     if let Err(e) = init_dirs(&app) {
         eprintln!("初始化数据目录失败：{e}");
         std::process::exit(1);
+    }
+
+    if let Some(p) = &prep {
+        if p.fresh {
+            app_log(&format!(
+                "数据目录首次初始化：schema v{}，应用版本 v{}",
+                p.to_schema, p.to_app
+            ));
+        } else if p.downgrade {
+            app_log(&format!(
+                "WARNING: 数据目录 schema v{} 高于当前支持的 v{}（可能由更新版本写入），已跳过迁移",
+                p.from_schema, p.to_schema
+            ));
+        } else if p.upgraded {
+            app_log(&format!(
+                "检测到升级：{}（schema v{}）→ v{}（schema v{}），已自动创建升级前快照 {}（执行迁移={}）",
+                if p.from_app.is_empty() { "旧版本".to_string() } else { format!("v{}", p.from_app) },
+                p.from_schema,
+                p.to_app,
+                p.to_schema,
+                p.snapshot_id.clone().unwrap_or_default(),
+                p.migrated
+            ));
+        } else {
+            app_log(&format!(
+                "数据目录状态正常：应用 v{}，schema v{}",
+                p.to_app, p.to_schema
+            ));
+        }
     }
 
     // cgroup v2 availability probe (advisory only; never blocks startup).

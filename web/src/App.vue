@@ -1710,6 +1710,28 @@ async function onSettingsSaved(p: ConfigPayload) {
   permissionMode.value = p.permission_mode;
 }
 
+// 备份回滚 / 导入后：配置、Key、规则、会话列表都已替换，重新加载主界面状态。
+async function onDataReloaded() {
+  await loadConfig();
+  try {
+    await loadSessions();
+  } catch (e: any) {
+    toast("刷新会话列表失败：" + (e?.message || e), "error");
+    return;
+  }
+  const pick =
+    sessions.value.find((s) => s.id === currentSessionId.value) || sessions.value[0] || null;
+  if (pick) {
+    switchSession(pick.id);
+  } else {
+    closeWs();
+    resetViewState();
+    currentSessionId.value = "";
+    currentMeta.value = null;
+  }
+  toast("数据已重新加载", "success");
+}
+
 async function switchModel(providerId: string, modelId: string) {
   if (!providerId || !modelId) {
     modelMenuOpen.value = false;
@@ -2340,6 +2362,7 @@ onBeforeUnmount(() => {
       :payload="configPayload"
       @close="settingsOpen = false"
       @saved="onSettingsSaved"
+      @reloaded="onDataReloaded"
     />
   </div>
 </template>

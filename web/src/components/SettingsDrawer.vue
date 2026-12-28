@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
-import { api } from "../api";
+import { api, BASE_PATH } from "../api";
 import Icon from "./Icon.vue";
 import type { ConfigPayload, ProviderConfig, ProviderModel, RulesFile, Rule, WhitelistEntry } from "../types";
 
@@ -8,9 +8,10 @@ const props = defineProps<{ payload: ConfigPayload }>();
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "saved", payload: ConfigPayload): void;
+  (e: "reloaded"): void;
 }>();
 
-type TabId = "model" | "runtime" | "rules";
+type TabId = "model" | "runtime" | "rules" | "backup";
 const activeTab = ref<TabId>("model");
 
 // ---------------- providers & models ----------------
@@ -581,6 +582,209 @@ async function saveRules() {
   }
 }
 
+
+// ---------------- backups (Stage 0 safety net) ----------------
+interface BackupHistory {
+  at: number;
+  action: string;
+  from_schema: number;
+  to_schema: number;
+  from_app: string;
+  to_app: string;
+  note?: string;
+}
+interface BackupSnapshot {
+  id: string;
+  kind: string;
+  label: string;
+  note: string;
+  created_at: number;
+  app_version: string;
+  schema_version: number;
+  files: string[];
+  total_bytes: number;
+}
+interface BackupsPayload {
+  app_version: string;
+  schema_version: number;
+  data_schema_version: number;
+  data_app_version: string;
+  schema_updated_at: number;
+  snapshot_limit: number;
+  history: BackupHistory[];
+  snapshots: BackupSnapshot[];
+}
+
+const backupsData = ref<BackupsPayload | null>(null);
+const backupMsg = ref<{ ok: boolean; text: string } | null>(null);
+const snapshotLabel = ref("");
+const snapshotNote = ref("");
+const backupBusy = ref("");
+const importFile = ref<HTMLInputElement | null>(null);
+
+const KIND_LABEL: Record<string, string> = {
+  "pre-upgrade": "升级前自动",
+  manual: "手动",
+  "pre-restore": "回滚前自动",
+  "pre-import": "导入前自动",
+};
+const HISTORY_ACTION_LABEL: Record<string, string> = {
+  init: "首次初始化",
+  migrate: "升级迁移",
+  restore: "回滚",
+  import: "导入备份",
+};
+
+function bkFmtTime(ms: number): string {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function bkFmtBytes(n: number): string {
+  if (!n) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
+async function loadBackups() {
+  backupBusy.value = "list";
+  try {
+    backupsData.value = await api<BackupsPayload>("/api/backups");
+  } catch (e: any) {
+    backupMsg.value = { ok: false, text: `加载备份信息失败：${e?.message || e}` };
+  } finally {
+    backupBusy.value = "";
+  }
+}
+
+async function createSnapshot() {
+  backupBusy.value = "create";
+  backupMsg.value = null;
+  try {
+    const res = await api<{ ok: boolean; snapshot: BackupSnapshot }>("/api/backups", {
+      method: "POST",
+      body: { label: snapshotLabel.value.trim(), note: snapshotNote.value.trim() },
+    });
+    snapshotLabel.value = "";
+    snapshotNote.value = "";
+    await loadBackups();
+    backupMsg.value = { ok: true, text: `快照已创建：${res.snapshot.label || res.snapshot.id}` };
+  } catch (e: any) {
+    backupMsg.value = { ok: false, text: `创建快照失败：${e?.message || e}` };
+  } finally {
+    backupBusy.value = "";
+  }
+}
+
+async function reloadAfterDataSwap() {
+  try {
+    const p = await api<ConfigPayload>("/api/config");
+    emit("saved", p);
+  } catch {
+    /* 主界面会继续尝试刷新配置 */
+  }
+  await loadRules();
+  emit("reloaded");
+  await loadBackups();
+}
+
+async function restoreSnapshot(s: BackupSnapshot) {
+  if (
+    !window.confirm(
+      `确定回滚到快照「${s.label || s.id}」？\n\n当前配置、服务商与 API Key、规则、权限模式、会话列表将恢复到该快照；运行中的会话会被停止，回滚前会自动保存当前状态。`
+    )
+  )
+    return;
+  backupBusy.value = `restore:${s.id}`;
+  backupMsg.value = null;
+  try {
+    const res = await api<any>(`/api/backups/${encodeURIComponent(s.id)}/restore`, { method: "POST" });
+    await reloadAfterDataSwap();
+    backupMsg.value = {
+      ok: true,
+      text: `${res.note || "已回滚到快照"}（回滚前状态已保存为快照 ${res.pre_snapshot?.id || "自动快照"}）`,
+    };
+  } catch (e: any) {
+    backupMsg.value = { ok: false, text: `回滚失败：${e?.message || e}` };
+  } finally {
+    backupBusy.value = "";
+  }
+}
+
+async function deleteSnapshot(s: BackupSnapshot) {
+  if (!window.confirm(`确定删除快照「${s.label || s.id}」？此操作不可撤销。`)) return;
+  backupBusy.value = `delete:${s.id}`;
+  backupMsg.value = null;
+  try {
+    await api(`/api/backups/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+    await loadBackups();
+    backupMsg.value = { ok: true, text: "快照已删除" };
+  } catch (e: any) {
+    backupMsg.value = { ok: false, text: `删除失败：${e?.message || e}` };
+  } finally {
+    backupBusy.value = "";
+  }
+}
+
+function exportBackup(withSecrets: boolean) {
+  backupMsg.value = null;
+  if (
+    withSecrets &&
+    !window.confirm(
+      "含 API Key 的备份文件会把密钥以明文写入下载文件，请只保存到可信位置并妥善保管。\n\n继续导出？"
+    )
+  )
+    return;
+  const a = document.createElement("a");
+  a.href = `${BASE_PATH}/api/backups/export?secrets=${withSecrets ? 1 : 0}`;
+  a.download = "";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  backupMsg.value = {
+    ok: true,
+    text: withSecrets ? "已开始下载含 API Key 的备份…" : "已开始下载备份（不含 API Key）…",
+  };
+}
+
+async function onImportFile(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  backupMsg.value = null;
+  if (
+    !window.confirm(
+      `确定导入备份「${file.name}」？\n\n导入会替换当前配置、规则、权限模式、会话列表与会话历史（若备份包含 API Key 也会替换密钥）；运行中的会话会被停止，导入前会自动保存当前状态快照。`
+    )
+  )
+    return;
+  backupBusy.value = "import";
+  try {
+    const buf = await file.arrayBuffer();
+    const res = await fetch(`${BASE_PATH}/api/backups/import`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/x-tar", Accept: "application/json" },
+      body: buf,
+    });
+    const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    if (!res.ok) throw new Error(data?.error || `导入失败（HTTP ${res.status}）`);
+    await reloadAfterDataSwap();
+    backupMsg.value = {
+      ok: true,
+      text: `${data.note || "备份已导入"}（写入 ${data.files_written} 个文件；导入前状态已保存为快照 ${data.pre_snapshot?.id || "自动快照"}）`,
+    };
+  } catch (e: any) {
+    backupMsg.value = { ok: false, text: `导入失败：${e?.message || e}` };
+  } finally {
+    backupBusy.value = "";
+  }
+}
+
 const tabs = computed(() => [
   { id: "model" as TabId, icon: "sparkles", title: "模型", desc: "服务商、多模型与密钥" },
   { id: "runtime" as TabId, icon: "sliders", title: "运行环境", desc: "目录、限额与回收", dot: props.payload.cgroup.ok ? "ok" : "warn" },
@@ -591,11 +795,21 @@ const tabs = computed(() => [
     desc: "审批规则与白名单",
     badge: rulesLoaded.value ? String(rulesData.value.rules.length) : "",
   },
+  {
+    id: "backup" as TabId,
+    icon: "database",
+    title: "备份与恢复",
+    desc: "快照、回滚、导出导入",
+    badge: backupsData.value ? String(backupsData.value.snapshots.length) : "",
+  },
 ]);
 
 const ACTION_LABEL: Record<string, string> = { ask: "审批 ask", deny: "拦截 deny", allow: "放行 allow" };
 
-onMounted(loadRules);
+onMounted(() => {
+  loadRules();
+  loadBackups();
+});
 </script>
 
 <template>
@@ -1170,6 +1384,166 @@ onMounted(loadRules);
             <div v-else class="empty-inline">
               <span class="spinner"></span>
               <span>正在加载规则…</span>
+            </div>
+          </section>
+
+          <!-- ============ 备份与恢复 ============ -->
+          <section v-show="activeTab === 'backup'" class="panel-section">
+            <div class="panel-head">
+              <h3>备份与恢复 <span class="inline-tag">升级安全网</span></h3>
+              <p>升级前会自动创建快照并可一键回滚；快照保存在本机数据目录，导出备份可另存到其他位置（可选是否包含 API Key）。</p>
+            </div>
+
+            <div class="backup-meta-grid">
+              <div class="backup-meta-card">
+                <span class="backup-meta-ico"><Icon name="info" :size="17" /></span>
+                <div>
+                  <small>应用版本</small>
+                  <strong id="bk-app-version">v{{ backupsData?.app_version || "—" }}</strong>
+                </div>
+              </div>
+              <div class="backup-meta-card">
+                <span class="backup-meta-ico"><Icon name="database" :size="17" /></span>
+                <div>
+                  <small>数据结构版本</small>
+                  <strong id="bk-schema-version">数据 v{{ backupsData?.data_schema_version ?? "—" }} / 支持 v{{ backupsData?.schema_version ?? "—" }}</strong>
+                </div>
+              </div>
+              <div class="backup-meta-card">
+                <span class="backup-meta-ico"><Icon name="clock" :size="17" /></span>
+                <div>
+                  <small>数据结构更新于</small>
+                  <strong id="bk-updated-at">{{ backupsData?.schema_updated_at ? bkFmtTime(backupsData.schema_updated_at) : "—" }}</strong>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="backupsData && backupsData.history.length" class="backup-history-line">
+              <Icon name="history" :size="13" />
+              <span>
+                最近记录：
+                <template v-for="(h, i) in backupsData.history.slice(0, 3)" :key="i">
+                  <span v-if="i" class="sep">·</span>
+                  {{ HISTORY_ACTION_LABEL[h.action] || h.action }} {{ bkFmtTime(h.at) }}
+                </template>
+              </span>
+            </div>
+
+            <section class="backup-card">
+              <div class="section-head">
+                <div class="section-head-text">
+                  <h4>创建快照</h4>
+                  <p>快照包含配置、服务商与 API Key、规则、权限模式、会话元数据与 Ling 会话历史；最多保留最近 {{ backupsData?.snapshot_limit || 12 }} 个，超出后自动清理最旧的快照。</p>
+                </div>
+              </div>
+              <div class="form-card">
+                <div class="grid2">
+                  <div class="field">
+                    <label for="bk-label">快照名称（可选）</label>
+                    <div class="input-wrap">
+                      <Icon name="archive" :size="15" />
+                      <input id="bk-label" v-model="snapshotLabel" type="text" maxlength="80" placeholder="例如：升级前 / 改动前" autocomplete="off" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="bk-note">备注（可选）</label>
+                    <div class="input-wrap">
+                      <Icon name="file-text" :size="15" />
+                      <input id="bk-note" v-model="snapshotNote" type="text" maxlength="200" placeholder="这次快照的用途" autocomplete="off" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="section-actions">
+                <div class="action-buttons">
+                  <button id="bk-create" class="btn primary" type="button" :disabled="backupBusy !== ''" @click="createSnapshot">
+                    <Icon :name="backupBusy === 'create' ? 'loader' : 'plus'" :size="15" :spin="backupBusy === 'create'" /> 立即创建快照
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section class="backup-card">
+              <div class="section-head">
+                <div class="section-head-text">
+                  <h4>快照列表 <span class="count-pill">{{ backupsData?.snapshots.length || 0 }}</span></h4>
+                  <p>回滚会停止运行中的会话，并把配置、API Key、规则、权限模式与会话列表恢复到所选快照；回滚前会自动保存当前状态快照。</p>
+                </div>
+                <button class="btn small" type="button" :disabled="backupBusy !== ''" @click="loadBackups">
+                  <Icon :name="backupBusy === 'list' ? 'loader' : 'refresh'" :size="14" :spin="backupBusy === 'list'" /> 刷新
+                </button>
+              </div>
+              <div v-if="backupsData && backupsData.snapshots.length === 0" class="empty-inline">
+                <Icon name="archive" :size="16" />
+                <span>还没有快照。升级时会自动创建；也可以点击上方「立即创建快照」。</span>
+              </div>
+              <div v-else class="snap-rows">
+                <div
+                  v-for="s in backupsData?.snapshots || []"
+                  :key="s.id"
+                  class="snap-row"
+                  :data-snap-id="s.id"
+                  :data-snap-kind="s.kind"
+                >
+                  <span class="snap-kind" :class="'kind-' + s.kind">{{ KIND_LABEL[s.kind] || s.kind }}</span>
+                  <div class="snap-main">
+                    <strong class="snap-label">{{ s.label || s.id }}</strong>
+                    <div class="snap-meta">
+                      <span>{{ bkFmtTime(s.created_at) }}</span>
+                      <span>v{{ s.app_version || "?" }} · schema v{{ s.schema_version }}</span>
+                      <span>{{ bkFmtBytes(s.total_bytes) }} · {{ s.files.length }} 项</span>
+                    </div>
+                    <code class="snap-id">{{ s.id }}</code>
+                    <small v-if="s.note" class="snap-note">{{ s.note }}</small>
+                  </div>
+                  <div class="snap-actions">
+                    <button class="btn small snap-restore" type="button" :disabled="backupBusy !== ''" @click="restoreSnapshot(s)">
+                      <Icon name="rotate-ccw" :size="13" /> 回滚
+                    </button>
+                    <button class="btn small danger-ghost snap-delete" type="button" :disabled="backupBusy !== ''" @click="deleteSnapshot(s)">
+                      <Icon name="trash" :size="13" /> 删除
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="backup-card">
+              <div class="section-head">
+                <div class="section-head-text">
+                  <h4>导出与导入备份</h4>
+                  <p>备份是标准 <code>.tar</code> 文件，包含配置、规则、权限模式、会话列表与会话历史。<strong>含 API Key 的备份请妥善保管</strong>；导入前会自动创建当前状态快照。</p>
+                </div>
+              </div>
+              <div class="backup-io-grid">
+                <div class="backup-io-box">
+                  <h5><Icon name="download" :size="15" /> 导出备份</h5>
+                  <p>选择是否把服务器上保存的 API Key 一并导出；不含 Key 的备份在导入时不会覆盖现有 Key。</p>
+                  <div class="backup-io-actions">
+                    <button id="bk-export" class="btn" type="button" @click="exportBackup(false)">
+                      <Icon name="download" :size="15" /> 导出（不含 Key）
+                    </button>
+                    <button id="bk-export-secrets" class="btn danger-ghost" type="button" @click="exportBackup(true)">
+                      <Icon name="key" :size="15" /> 导出（含 API Key）
+                    </button>
+                  </div>
+                </div>
+                <div class="backup-io-box">
+                  <h5><Icon name="upload" :size="15" /> 导入备份</h5>
+                  <p>从本机选择之前导出的 <code>.tar</code> 备份文件恢复；配置、规则与 Key 校验通过后才会替换，运行中的会话将停止。</p>
+                  <div class="backup-io-actions">
+                    <input id="bk-import-input" ref="importFile" style="display: none" type="file" accept=".tar,application/x-tar" @change="onImportFile" />
+                    <button id="bk-import" class="btn" type="button" :disabled="backupBusy !== ''" @click="importFile?.click()">
+                      <Icon :name="backupBusy === 'import' ? 'loader' : 'upload'" :size="15" :spin="backupBusy === 'import'" /> 选择备份文件并导入
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div v-if="backupMsg" class="notice" :class="backupMsg.ok ? 'ok' : 'err'">
+              <Icon :name="backupMsg.ok ? 'check' : 'alert-triangle'" :size="15" />
+              <span>{{ backupMsg.text }}</span>
             </div>
           </section>
         </div>
