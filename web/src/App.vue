@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
-import { api, wsUrl } from "./api";
+import { api, BASE_PATH, wsUrl } from "./api";
 import { copyText, renderMarkdown } from "./markdown";
 import Icon from "./components/Icon.vue";
 import SettingsDrawer from "./components/SettingsDrawer.vue";
@@ -88,6 +88,124 @@ function imageExt(mime: string): string {
   if (mime === "image/gif") return "gif";
   if (mime === "image/bmp") return "png";
   return "png";
+}
+
+interface PendingFile {
+  key: number;
+  file: File;
+  name: string;
+  size: number;
+  mime: string;
+  category: string;
+  previewable: boolean;
+  status: "uploading" | "ready" | "error";
+  progress: number;
+  error?: string;
+  serverId?: string;
+  removed?: boolean;
+  xhr?: XMLHttpRequest;
+}
+
+interface MessageAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  category: string;
+  preview: boolean;
+}
+
+const MAX_PENDING_FILES = 8;
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+const BLOCKED_EXT_RE = /\.(exe|dll|msi|msp|com|scr|cpl|sys|drv|lnk|reg|vbs|vbe|wsf|wsh|hta|so|dylib)$/i;
+const CATEGORY_LABELS: Record<string, string> = {
+  document: "文档",
+  spreadsheet: "表格",
+  presentation: "演示文稿",
+  text: "文本",
+  code: "代码",
+  audio: "音频",
+  video: "视频",
+  archive: "压缩包",
+  image: "图片",
+  other: "文件",
+};
+const CATEGORY_ICONS: Record<string, string> = {
+  document: "file-text",
+  spreadsheet: "table",
+  presentation: "presentation",
+  text: "file-text",
+  code: "code",
+  audio: "music",
+  video: "video",
+  archive: "archive",
+  image: "image",
+  other: "file",
+};
+const EXT_CATEGORY: Record<string, string> = (() => {
+  const m: Record<string, string> = {};
+  const put = (cat: string, exts: string) => exts.split(" ").forEach((e) => (m[e] = cat));
+  put("document", "pdf doc docx odt rtf epub mobi");
+  put("spreadsheet", "xls xlsx ods csv tsv");
+  put("presentation", "ppt pptx odp");
+  put("text", "txt log ini cfg conf env srt vtt lrc nfo md markdown rst");
+  put(
+    "code",
+    "json jsonl ndjson geojson xml plist xaml yaml yml toml html htm xhtml css scss sass less js mjs cjs jsx ts tsx mts cts vue svelte py pyi pyw ipynb rb erb php java kt kts scala groovy gradle go rs c h cc cpp cxx hpp hh cs swift m mm sh bash zsh fish ps1 bat cmd sql graphql gql proto lua r dart ex exs erl hrl clj cljs hs ml mli fs fsx pl pm vb asm s sol zig nim v sv vhd vhdl patch diff mk cmake tex bib makefile dockerfile"
+  );
+  put("audio", "mp3 wav flac aac ogg oga m4a opus wma mid midi amr aiff aif");
+  put("video", "mp4 m4v mov webm mkv avi flv wmv mpg mpeg 3gp ogv rmvb");
+  put("archive", "zip tar gz tgz bz2 tbz2 xz txz 7z rar zst lz4");
+  put("image", "png jpg jpeg webp gif bmp svg avif ico tif tiff heic heif psd");
+  return m;
+})();
+
+function fileExtLower(name: string): string {
+  const m = /\.([A-Za-z0-9]+)$/.exec(name || "");
+  return m ? m[1].toLowerCase() : "";
+}
+
+function guessCategory(name: string, mime: string): string {
+  const lower = (name || "").toLowerCase();
+  if (
+    ["makefile", "dockerfile", "cmakelists.txt", ".gitignore", ".dockerignore", ".env", ".editorconfig", ".npmrc"].includes(lower)
+  ) {
+    return "code";
+  }
+  const ext = fileExtLower(name);
+  if (EXT_CATEGORY[ext]) return EXT_CATEGORY[ext];
+  if ((mime || "").toLowerCase().startsWith("image/")) return "image";
+  return "other";
+}
+
+function categoryLabel(cat: string): string {
+  return CATEGORY_LABELS[cat] || "文件";
+}
+
+function categoryIcon(cat: string): string {
+  return CATEGORY_ICONS[cat] || "file";
+}
+
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "0 B";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+/** Images that the existing inline vision pipeline can preview/convert (not HEIC/PSD etc.). */
+function isImagePipelineFile(file: File): boolean {
+  const name = file.name || "";
+  if (!name && !file.type) return true;
+  if (/\.(heic|heif)$/i.test(name)) return false;
+  const mime = normalizeImageMime(file.type);
+  if (mime === "image/heic" || mime === "image/heif") return false;
+  if (IMAGE_EXT_RE.test(name)) return true;
+  return (
+    mime.startsWith("image/") &&
+    ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/avif", "image/svg+xml", "image/x-icon", "image/tiff", "image/vnd.microsoft.icon"].includes(mime)
+  );
 }
 
 function sniffImageMime(bytes: Uint8Array): string {
@@ -223,8 +341,18 @@ const connected = ref(false);
 const connState = ref<"connecting" | "connected" | "reconnecting" | "offline">("connecting");
 const input = ref("");
 const pendingImages = ref<PendingImage[]>([]);
+const pendingFiles = ref<PendingFile[]>([]);
 const imageInputEl = ref<HTMLInputElement | null>(null);
 const dragging = ref(false);
+const previewState = reactive({
+  open: false,
+  loading: false,
+  error: "",
+  name: "",
+  size: 0,
+  content: "",
+  truncated: false,
+});
 const steer = ref(false);
 const toasts = ref<{ id: number; text: string; type: "info" | "error" | "ok" }[]>([]);
 const nowMs = ref(Date.now());
@@ -244,6 +372,7 @@ let toastSeq = 0;
 let clockTimer: number | null = null;
 let closingIntentionally = false;
 let imageSeq = 0;
+let fileSeq = 0;
 let dragDepth = 0;
 
 const providers = computed(() => configPayload.value?.providers || configPayload.value?.config.providers || []);
@@ -280,8 +409,14 @@ const currentProviderName = computed(
 );
 const modelMenuOpen = ref(false);
 const modelSwitching = ref("");
-const hasPendingImages = computed(() => pendingImages.value.length > 0);
-const canSend = computed(() => connected.value && (!!input.value.trim() || hasPendingImages.value));
+const hasPendingAttachments = computed(() => pendingImages.value.length > 0 || pendingFiles.value.length > 0);
+const canSend = computed(() => connected.value && (!!input.value.trim() || hasPendingAttachments.value));
+const sendTitle = computed(() => {
+  if (!connected.value) return "连接已断开";
+  if (pendingFiles.value.some((f) => f.status === "uploading")) return "附件仍在上传，请稍候";
+  if (pendingFiles.value.some((f) => f.status === "error")) return "有附件上传失败，请重试或移除";
+  return "发送";
+});
 const isActive = computed(() => running.value || busy.value);
 const showScrollBtn = computed(() => !atBottom.value && messages.value.length > 0);
 const connLabel = computed(() => {
@@ -551,11 +686,7 @@ function extractClipboardFiles(dt: DataTransfer | null): File[] {
 }
 
 function isLikelyImage(file: File): boolean {
-  const t = normalizeImageMime(file.type);
-  if (t.startsWith("image/")) return true;
-  if (t) return false;
-  // Some apps put files on the clipboard with an empty MIME type; detect by name.
-  return IMAGE_EXT_RE.test(file.name || "") || !file.name;
+  return isImagePipelineFile(file);
 }
 
 async function addImageFiles(files: File[]) {
@@ -605,29 +736,35 @@ async function addImageFiles(files: File[]) {
   }
 }
 
+/** Split dropped/picked/pasted files into inline images vs general file attachments. */
+function routeIncomingFiles(files: File[]) {
+  const images: File[] = [];
+  const others: File[] = [];
+  for (const f of files) {
+    if (!f) continue;
+    (isLikelyImage(f) ? images : others).push(f);
+  }
+  if (images.length) addImageFiles(images);
+  if (others.length) addFileAttachments(others);
+}
+
 /** Document-level paste so Ctrl+V works even when the textarea is not focused. */
 function onDocumentPaste(e: ClipboardEvent) {
   if (settingsOpen.value || e.defaultPrevented) return;
   const files = extractClipboardFiles(e.clipboardData);
   if (!files.length) return;
-  const images = files.filter((f) => isLikelyImage(f));
-  if (!images.length) {
-    // Clipboard carries only non-image files (e.g. copied PDF): explain instead of doing nothing.
-    toast("仅支持粘贴图片（PNG / JPEG / WebP / GIF / BMP）", "error");
-    e.preventDefault();
-    return;
-  }
   e.preventDefault();
-  addImageFiles(images);
+  routeIncomingFiles(files);
 }
 
-function onPickImages(e: Event) {
+function onPickAttachments(e: Event) {
   const el = e.target as HTMLInputElement;
-  if (el.files && el.files.length) addImageFiles(Array.from(el.files));
+  const files = el.files ? Array.from(el.files) : [];
   el.value = "";
+  if (files.length) routeIncomingFiles(files);
 }
 
-function triggerImagePicker() {
+function triggerAttachmentPicker() {
   imageInputEl.value?.click();
 }
 
@@ -668,12 +805,179 @@ function onDocDrop(e: DragEvent) {
   if (settingsOpen.value || !hasDraggedFiles(e)) return;
   e.preventDefault();
   const files = Array.from(e.dataTransfer?.files || []);
-  if (files.length) addImageFiles(files);
-  else if (wasDragging) toast("未检测到可添加的图片文件", "error");
+  if (files.length) routeIncomingFiles(files);
+  else if (wasDragging) toast("未检测到可添加的附件文件", "error");
 }
 
 function removePendingImage(id: number) {
   pendingImages.value = pendingImages.value.filter((x) => x.id !== id);
+}
+
+// ---------- general file attachments (documents / media / archives / text / code ...) ----------
+function attachmentUrl(aid: string): string {
+  return `${BASE_PATH}/api/sessions/${encodeURIComponent(currentSessionId.value)}/attachments/${encodeURIComponent(aid)}`;
+}
+
+function uploadPendingFile(item: PendingFile) {
+  if (item.removed) return;
+  if (!currentSessionId.value) {
+    item.status = "error";
+    item.error = "当前没有可用会话";
+    return;
+  }
+  item.status = "uploading";
+  item.progress = 0;
+  item.error = undefined;
+  const sid = currentSessionId.value;
+  readAsDataUrl(item.file)
+    .then((dataUrl) => {
+      if (item.removed) return;
+      const comma = dataUrl.indexOf(",");
+      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : "";
+      if (!base64) throw new Error("读取文件失败");
+      const xhr = new XMLHttpRequest();
+      item.xhr = xhr;
+      xhr.open("POST", `${BASE_PATH}/api/sessions/${encodeURIComponent(sid)}/attachments`);
+      xhr.setRequestHeader("Content-Type", "application/json");
+      xhr.setRequestHeader("Accept", "application/json");
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          item.progress = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+        }
+      };
+      xhr.onload = () => {
+        item.xhr = undefined;
+        if (item.removed) return;
+        let data: any = null;
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data?.attachment) {
+          const a = data.attachment;
+          item.status = "ready";
+          item.progress = 100;
+          item.serverId = String(a.id);
+          item.name = String(a.name || item.name);
+          item.mime = String(a.mime || item.mime);
+          item.size = Number(a.size) || item.size;
+          item.category = String(a.category || item.category);
+          item.previewable = !!a.preview;
+          if (!item.previewable) {
+            toast(
+              `已添加「${item.name}」（${categoryLabel(item.category)}，不支持在线预览，将作为文件附件提交给模型处理）`,
+              "info"
+            );
+          }
+        } else {
+          item.status = "error";
+          item.error = data?.error || `上传失败（HTTP ${xhr.status}）`;
+          toast(`附件「${item.name}」${item.error}`, "error");
+        }
+      };
+      xhr.onerror = () => {
+        item.xhr = undefined;
+        if (item.removed) return;
+        item.status = "error";
+        item.error = "网络错误，上传失败";
+        toast(`附件「${item.name}」上传失败：网络错误`, "error");
+      };
+      xhr.onabort = () => {
+        item.xhr = undefined;
+      };
+      xhr.send(JSON.stringify({ name: item.name, mime: item.mime, size: item.size, data: base64 }));
+    })
+    .catch((err: any) => {
+      if (item.removed) return;
+      item.status = "error";
+      item.error = err?.message || "读取文件失败";
+      toast(`附件「${item.name}」上传失败：${item.error}`, "error");
+    });
+}
+
+function addFileAttachments(files: File[]) {
+  for (const file of files) {
+    if (!file) continue;
+    if (pendingFiles.value.length >= MAX_PENDING_FILES) {
+      toast(`一次最多附加 ${MAX_PENDING_FILES} 个文件`, "error");
+      break;
+    }
+    const name = file.name || "未命名文件";
+    if (BLOCKED_EXT_RE.test(name)) {
+      toast(`暂不支持该附件类型（可执行文件）：${name}`, "error");
+      continue;
+    }
+    if (file.size === 0) {
+      toast(`文件为空或不是普通文件，无法上传：${name}`, "error");
+      continue;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      toast(`文件「${name}」超过 ${Math.round(MAX_ATTACHMENT_BYTES / 1024 / 1024)}MB 上限，无法上传`, "error");
+      continue;
+    }
+    const mime = normalizeImageMime(file.type);
+    const category = guessCategory(name, mime);
+    const item = reactive({
+      key: ++fileSeq,
+      file,
+      name,
+      size: file.size,
+      mime,
+      category,
+      previewable: category === "text" || category === "code",
+      status: "uploading",
+      progress: 0,
+    }) as PendingFile;
+    pendingFiles.value.push(item);
+    uploadPendingFile(item);
+  }
+}
+
+function retryPendingFile(key: number) {
+  const item = pendingFiles.value.find((f) => f.key === key);
+  if (item && item.status === "error") uploadPendingFile(item);
+}
+
+function removePendingFile(key: number) {
+  const idx = pendingFiles.value.findIndex((f) => f.key === key);
+  if (idx < 0) return;
+  const item = pendingFiles.value[idx];
+  item.removed = true;
+  if (item.xhr) {
+    try {
+      item.xhr.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+  pendingFiles.value.splice(idx, 1);
+  if (item.status === "ready" && item.serverId && currentSessionId.value) {
+    const aid = item.serverId;
+    api(`/api/sessions/${encodeURIComponent(currentSessionId.value)}/attachments/${encodeURIComponent(aid)}`, {
+      method: "DELETE",
+    }).catch(() => {});
+  }
+}
+
+function clearPendingFiles(deleteUploaded = false) {
+  for (const item of pendingFiles.value) {
+    item.removed = true;
+    if (item.xhr) {
+      try {
+        item.xhr.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (deleteUploaded && item.status === "ready" && item.serverId && currentSessionId.value) {
+      const aid = item.serverId;
+      api(`/api/sessions/${encodeURIComponent(currentSessionId.value)}/attachments/${encodeURIComponent(aid)}`, {
+        method: "DELETE",
+      }).catch(() => {});
+    }
+  }
+  pendingFiles.value = [];
 }
 
 function imageDataUrl(b: any): string {
@@ -705,8 +1009,82 @@ function messageImages(m: AgentMessage): string[] {
   return out;
 }
 
+const ATTACH_BLOCK_RE = /\[附件清单\][^\n]*\n([\s\S]*?)\[\/附件清单\]/;
+
+function rawUserText(m: AgentMessage): string {
+  if (!Array.isArray(m.content)) return "";
+  return m.content
+    .filter((b) => b?.type === "text" && b.text)
+    .map((b) => String(b.text))
+    .join("\n\n");
+}
+
+/** Parse the `[附件清单]` manifest block out of a user message (text + file cards). */
+function userParsed(m: AgentMessage): { text: string; files: MessageAttachment[]; raw: string } {
+  const raw = rawUserText(m);
+  const cached = (m as any).__parsed;
+  if (cached && cached.raw === raw) return cached;
+  const match = raw.match(ATTACH_BLOCK_RE);
+  const files: MessageAttachment[] = [];
+  let text = raw;
+  if (match) {
+    for (const line of match[1].split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        const o = JSON.parse(t);
+        if (o && o.id && o.name) {
+          files.push({
+            id: String(o.id),
+            name: String(o.name),
+            mime: String(o.mime || ""),
+            size: Number(o.size) || 0,
+            category: String(o.category || "other"),
+            preview: !!o.preview,
+          });
+        }
+      } catch {
+        /* ignore malformed manifest line */
+      }
+    }
+    text = raw.replace(ATTACH_BLOCK_RE, "").replace(/\n{3,}/g, "\n\n").trim();
+  }
+  const parsed = { text, files, raw };
+  (m as any).__parsed = parsed;
+  return parsed;
+}
+
 function userMessageHasText(m: AgentMessage): boolean {
-  return Array.isArray(m.content) && m.content.some((b) => b?.type === "text" && !!b.text);
+  return userParsed(m).text.length > 0;
+}
+
+async function openAttachmentPreview(f: MessageAttachment) {
+  previewState.open = true;
+  previewState.loading = true;
+  previewState.error = "";
+  previewState.name = f.name;
+  previewState.size = f.size;
+  previewState.content = "";
+  previewState.truncated = false;
+  try {
+    const res = await fetch(attachmentUrl(f.id), { credentials: "same-origin" });
+    if (!res.ok) throw new Error(`加载失败（HTTP ${res.status}）`);
+    const buf = await res.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const LIMIT = 200 * 1024;
+    previewState.truncated = bytes.length > LIMIT;
+    previewState.content = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, Math.min(bytes.length, LIMIT)));
+  } catch (e: any) {
+    previewState.error = e?.message || "加载失败";
+  } finally {
+    previewState.loading = false;
+  }
+}
+
+function closeAttachmentPreview() {
+  previewState.open = false;
+  previewState.content = "";
+  previewState.error = "";
 }
 
 // ---------- data loading ----------
@@ -759,6 +1137,8 @@ function resetViewState() {
   streamingKey = null;
   steer.value = false;
   clearPendingImages();
+  clearPendingFiles(true);
+  closeAttachmentPreview();
   clearToolCards();
 }
 
@@ -1184,11 +1564,23 @@ function finalizeStreaming() {
 function sendPrompt() {
   const text = input.value;
   const images = pendingImages.value;
-  if (!text.trim() && images.length === 0) return;
+  const files = pendingFiles.value;
+  if (!text.trim() && images.length === 0 && files.length === 0) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     toast("连接已断开，正在重连，请稍后再试", "error");
     return;
   }
+  if (files.some((f) => f.status === "uploading")) {
+    toast("附件仍在上传，请稍候再发送", "info");
+    return;
+  }
+  const failed = files.find((f) => f.status === "error");
+  if (failed) {
+    toast(`附件「${failed.name}」上传失败，请重试或移除后再发送`, "error");
+    return;
+  }
+  const fileIds = files.filter((f) => f.status === "ready" && f.serverId).map((f) => f.serverId as string);
+  if (!text.trim() && images.length === 0 && fileIds.length === 0) return;
   const payload: any = { type: "prompt", message: text };
   if (images.length > 0) {
     payload.images = images.map((img) => ({
@@ -1197,6 +1589,7 @@ function sendPrompt() {
       mimeType: img.mimeType,
     }));
   }
+  if (fileIds.length > 0) payload.attachments = fileIds;
   if (isActive.value && steer.value) payload.behavior = "steer";
   try {
     ws.send(JSON.stringify(payload));
@@ -1206,6 +1599,7 @@ function sendPrompt() {
   }
   input.value = "";
   clearPendingImages();
+  clearPendingFiles(false);
   atBottom.value = true;
   nextTick(() => {
     if (inputEl.value) {
@@ -1686,10 +2080,34 @@ onBeforeUnmount(() => {
                   <span class="msg-name">你</span>
                   <span class="msg-time">{{ formatClock(m.timestamp) }}</span>
                 </div>
-                <div class="bubble user-bubble" :class="{ 'image-only': !userMessageHasText(m) && messageImages(m).length > 0 }">
-                  <template v-for="(b, bi) in (Array.isArray(m.content) ? m.content : [])" :key="bi">
-                    <div v-if="b.type === 'text' && b.text" class="plain-text">{{ b.text }}</div>
-                  </template>
+                <div
+                  class="bubble user-bubble"
+                  :class="{
+                    'image-only': !userMessageHasText(m) && (messageImages(m).length > 0 || userParsed(m).files.length > 0),
+                    'has-files': userParsed(m).files.length > 0,
+                  }"
+                >
+                  <div v-if="userParsed(m).text" class="plain-text">{{ userParsed(m).text }}</div>
+                  <div v-if="userParsed(m).files.length" class="msg-files" :class="{ single: userParsed(m).files.length === 1 }">
+                    <div v-for="f in userParsed(m).files" :key="f.id" class="msg-file-card" :class="[f.category]">
+                      <span class="msg-file-ico"><Icon :name="categoryIcon(f.category)" :size="17" /></span>
+                      <span class="msg-file-text">
+                        <strong :title="f.name">{{ f.name }}</strong>
+                        <small>
+                          {{ categoryLabel(f.category) }} · {{ formatBytes(f.size) }}
+                          <span v-if="!f.preview" class="no-preview-tag" title="该格式不支持在线预览，可下载查看；已作为文件附件提交给模型">不可预览</span>
+                        </small>
+                      </span>
+                      <span class="msg-file-actions">
+                        <button v-if="f.preview" class="icon-btn tiny" type="button" title="在线预览" @click="openAttachmentPreview(f)">
+                          <Icon name="eye" :size="14" />
+                        </button>
+                        <a class="icon-btn tiny" :href="attachmentUrl(f.id)" :title="'下载 ' + f.name" download>
+                          <Icon name="download" :size="14" />
+                        </a>
+                      </span>
+                    </div>
+                  </div>
                   <div v-if="messageImages(m).length" class="msg-images" :class="{ single: messageImages(m).length === 1 }">
                     <a
                       v-for="(src, ii) in messageImages(m)"
@@ -1764,22 +2182,61 @@ onBeforeUnmount(() => {
         <div class="composer-wrap">
           <div class="composer-box" :class="{ active: isActive, dragging }">
             <div v-if="dragging" class="composer-drop-hint">
-              <Icon name="image" :size="16" /> 松开鼠标添加图片到任务
+              <Icon name="paperclip" :size="16" /> 松开鼠标添加附件到任务
             </div>
-            <div v-if="pendingImages.length" class="composer-attachments" aria-label="待发送图片附件">
-              <div v-for="img in pendingImages" :key="img.id" class="attachment-card">
+            <div v-if="pendingImages.length || pendingFiles.length" class="composer-attachments" aria-label="待发送附件">
+              <div v-for="img in pendingImages" :key="'img-' + img.id" class="attachment-card">
                 <img class="attachment-thumb" :src="img.previewUrl" :alt="img.name" />
                 <button class="attachment-remove" type="button" title="移除图片" @click="removePendingImage(img.id)">
                   <Icon name="x" :size="12" :stroke-width="2.4" />
                 </button>
                 <span class="attachment-name" :title="img.name">{{ img.name }}</span>
               </div>
+              <div
+                v-for="f in pendingFiles"
+                :key="'file-' + f.key"
+                class="pending-file"
+                :class="[f.status, f.category]"
+              >
+                <span class="pending-file-ico"><Icon :name="categoryIcon(f.category)" :size="18" /></span>
+                <div class="pending-file-info">
+                  <strong class="pending-file-name" :title="f.name">{{ f.name }}</strong>
+                  <small class="pending-file-meta">
+                    <template v-if="f.status === 'uploading'">
+                      <Icon name="loader" :size="11" :spin="true" /> 上传中 {{ f.progress }}%
+                    </template>
+                    <template v-else-if="f.status === 'error'">
+                      <span class="pending-file-error"><Icon name="alert-triangle" :size="11" /> {{ f.error || "上传失败" }}</span>
+                    </template>
+                    <template v-else>
+                      <Icon name="check" :size="11" /> {{ categoryLabel(f.category) }} · {{ formatBytes(f.size) }}
+                      <span
+                        v-if="!f.previewable"
+                        class="no-preview-tag"
+                        title="该格式不支持在线预览，将作为文件附件提交给模型处理"
+                      >不可预览</span>
+                    </template>
+                  </small>
+                </div>
+                <button
+                  v-if="f.status === 'error'"
+                  class="pending-file-act"
+                  type="button"
+                  title="重试上传"
+                  @click="retryPendingFile(f.key)"
+                >
+                  <Icon name="refresh" :size="14" />
+                </button>
+                <button class="pending-file-act remove" type="button" title="移除附件" @click="removePendingFile(f.key)">
+                  <Icon name="x" :size="14" />
+                </button>
+              </div>
             </div>
             <textarea
               ref="inputEl"
               v-model="input"
               rows="1"
-              :placeholder="isActive ? '正在运行：默认排队（followUp），勾选插话可立即插入当前回合… 可粘贴 / 拖入图片' : '给 LingCode 发送任务，可粘贴 / 拖入 / 选择图片，Enter 发送，Shift + Enter 换行'"
+              :placeholder="isActive ? '正在运行：默认排队（followUp），勾选插话可立即插入当前回合… 可粘贴 / 拖入附件' : '给 LingCode 发送任务，可粘贴 / 拖入 / 选择附件（图片、文档、音视频等），Enter 发送，Shift + Enter 换行'"
               @input="autoGrow"
               @keydown="onInputKeydown"
             ></textarea>
@@ -1790,21 +2247,20 @@ onBeforeUnmount(() => {
                   for="composer-file-input"
                   role="button"
                   tabindex="0"
-                  aria-label="添加图片"
-                  title="添加图片（点击选择、Ctrl+V 粘贴或拖入）"
-                  @keydown.enter.prevent="triggerImagePicker"
-                  @keydown.space.prevent="triggerImagePicker"
+                  aria-label="添加附件"
+                  title="添加附件（图片、文档、表格、演示、文本/代码、音视频、压缩包等；也可 Ctrl+V 粘贴或拖入）"
+                  @keydown.enter.prevent="triggerAttachmentPicker"
+                  @keydown.space.prevent="triggerAttachmentPicker"
                 >
-                  <Icon name="image" :size="16" />
+                  <Icon name="paperclip" :size="16" />
                 </label>
                 <input
                   id="composer-file-input"
                   ref="imageInputEl"
                   class="sr-only"
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,image/*"
                   multiple
-                  @change="onPickImages"
+                  @change="onPickAttachments"
                 />
                 <label v-if="isActive" class="steer-chip" :class="{ on: steer }" title="在当前工具回合结束后、下一次模型调用前插入消息">
                   <input v-model="steer" type="checkbox" class="sr-only" />
@@ -1813,7 +2269,7 @@ onBeforeUnmount(() => {
                 </label>
                 <span v-else class="composer-hint">
                   <kbd>Enter</kbd> 发送 <span class="dot-sep">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
-                  <span class="dot-sep">·</span> 支持粘贴 / 拖入图片
+                  <span class="dot-sep">·</span> 支持粘贴 / 拖入 / 选择附件
                 </span>
                 <span v-if="isActive && steer" class="composer-hint subtle">插话会在下一次模型调用前插入</span>
                 <span v-else-if="isActive" class="composer-hint subtle">不勾选则排队 followUp</span>
@@ -1822,7 +2278,7 @@ onBeforeUnmount(() => {
                 class="send-btn"
                 type="button"
                 :disabled="!canSend"
-                :title="!connected ? '连接已断开' : '发送'"
+                :title="sendTitle"
                 @click="sendPrompt"
               >
                 <Icon name="arrow-up" :size="18" :stroke-width="2.2" />
@@ -1845,6 +2301,36 @@ onBeforeUnmount(() => {
       <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type">
         <Icon :name="t.type === 'ok' ? 'check' : t.type === 'error' ? 'alert-triangle' : 'info'" :size="15" />
         <span>{{ t.text }}</span>
+      </div>
+    </div>
+
+    <!-- 附件预览弹窗 -->
+    <div v-if="previewState.open" class="modal-mask preview-mask" @click.self="closeAttachmentPreview">
+      <div class="attachment-preview-modal" role="dialog" aria-modal="true" aria-label="附件预览">
+        <header class="preview-head">
+          <span class="preview-ico"><Icon name="file-text" :size="17" /></span>
+          <div class="preview-title">
+            <strong>{{ previewState.name }}</strong>
+            <small>{{ formatBytes(previewState.size) }} · 在线预览文本 / 代码类附件</small>
+          </div>
+          <button class="icon-btn" type="button" title="关闭" @click="closeAttachmentPreview">
+            <Icon name="x" :size="17" />
+          </button>
+        </header>
+        <div class="preview-body">
+          <div v-if="previewState.loading" class="preview-state">
+            <Icon name="loader" :size="16" :spin="true" /> 正在加载预览…
+          </div>
+          <div v-else-if="previewState.error" class="preview-state err">
+            <Icon name="alert-triangle" :size="16" /> {{ previewState.error }}
+          </div>
+          <template v-else>
+            <pre class="preview-text">{{ previewState.content }}</pre>
+            <div v-if="previewState.truncated" class="preview-note">
+              <Icon name="info" :size="12" /> 仅预览前 200 KB，完整内容请下载查看。
+            </div>
+          </template>
+        </div>
       </div>
     </div>
 

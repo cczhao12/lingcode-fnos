@@ -4702,3 +4702,333 @@ label.composer-attach-btn:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
 }
+
+/* ==========================================================================
+   Multi-format file attachments
+   ========================================================================== */
+.pending-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 250px;
+  min-width: 190px;
+  max-width: 300px;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #fbfcfe;
+  box-sizing: border-box;
+}
+
+.pending-file.uploading {
+  border-style: dashed;
+  background: #f8faff;
+}
+
+.pending-file.error {
+  border-color: var(--danger-line, #fecaca);
+  background: var(--danger-bg, #fef2f2);
+}
+
+.pending-file-ico {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: #eef2f8;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.pending-file.ready .pending-file-ico {
+  background: var(--brand-50);
+  color: var(--brand-700);
+}
+
+.pending-file.error .pending-file-ico {
+  background: var(--danger-bg, #fee2e2);
+  color: var(--danger, #dc2626);
+}
+
+.pending-file-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pending-file-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pending-file-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 4px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+.pending-file.error .pending-file-meta {
+  color: var(--danger, #dc2626);
+}
+
+.pending-file-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.pending-file-act {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.pending-file-act:hover {
+  background: #fff;
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.pending-file-act.remove:hover {
+  background: var(--danger-bg, #fef2f2);
+  border-color: var(--danger-line, #fecaca);
+  color: var(--danger, #dc2626);
+}
+
+.no-preview-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.55;
+  color: #92400e;
+  background: #fef3c7;
+  border: 1px solid #fde68a;
+  white-space: nowrap;
+}
+
+/* User message file cards */
+.msg-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  white-space: normal;
+}
+
+.user-bubble.image-only .msg-files {
+  margin-top: 0;
+}
+
+.user-bubble.has-files .msg-files {
+  min-width: min(320px, 100%);
+}
+
+.msg-file-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #fff;
+  min-width: 0;
+}
+
+.msg-file-ico {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--brand-50);
+  color: var(--brand-700);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.msg-file-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.msg-file-text strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-file-text small {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 10.8px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+.msg-file-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.msg-file-actions a.icon-btn {
+  text-decoration: none;
+}
+
+/* Attachment preview modal */
+.preview-mask {
+  z-index: 120;
+}
+
+.attachment-preview-modal {
+  width: min(880px, 100%);
+  max-height: 86dvh;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: 0 24px 70px rgba(15, 23, 42, 0.22);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.preview-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.preview-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--brand-50);
+  color: var(--brand-700);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.preview-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.preview-title strong {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-title small {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.preview-body {
+  flex: 1;
+  min-height: 180px;
+  overflow: auto;
+  padding: 12px 16px 16px;
+  background: #fbfcfe;
+}
+
+.preview-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 160px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.preview-state.err {
+  color: var(--danger, #dc2626);
+}
+
+.preview-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.preview-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+@media (max-width: 640px) {
+  .pending-file {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+
+  .composer-attachments {
+    max-height: 190px;
+    overflow-y: auto;
+  }
+
+  .attachment-preview-modal {
+    max-height: 90dvh;
+  }
+}

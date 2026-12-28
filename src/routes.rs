@@ -3,7 +3,7 @@ use crate::config::{self, ProviderConfig, ProviderModel, RulesFile};
 use crate::session::{self, Session};
 use crate::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{OriginalUri, Path as AxPath, Query, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxPath, Query, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -65,6 +65,15 @@ fn api_and_static_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/sessions/{id}",
             get(api_get_session).delete(api_delete_session).patch(api_patch_session),
+        )
+        .route(
+            "/api/sessions/{id}/attachments",
+            post(api_upload_attachment)
+                .layer(DefaultBodyLimit::max(crate::attachments::MAX_UPLOAD_BODY_BYTES)),
+        )
+        .route(
+            "/api/sessions/{id}/attachments/{aid}",
+            get(api_download_attachment).delete(api_delete_attachment),
         )
         .route("/api/ws", get(ws_handler))
         .fallback(static_handler)
@@ -2261,6 +2270,129 @@ async fn api_delete_session(State(app): State<Arc<AppState>>, AxPath(id): AxPath
     }
 }
 
+// ---------------------------------------------------------------------------
+// File attachments (documents, spreadsheets, media, archives, text/code, ...)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct UploadAttachmentReq {
+    name: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    mime: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    size: Option<u64>,
+    data: String,
+}
+
+fn rfc5987_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'.' | b'_' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+async fn api_upload_attachment(
+    State(app): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<UploadAttachmentReq>,
+) -> Response {
+    let exists = { app.sessions.lock().await.contains_key(&id) };
+    if !exists {
+        return json_err(StatusCode::NOT_FOUND, "会话不存在");
+    }
+    let max_b64 = crate::attachments::MAX_FILE_BYTES / 3 * 4 + 64;
+    if req.data.len() > max_b64 {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "文件超过大小上限（{} MB）",
+                crate::attachments::MAX_FILE_BYTES / 1024 / 1024
+            ),
+        );
+    }
+    let data = match crate::attachments::decode_base64(&req.data) {
+        Ok(d) => d,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    match crate::attachments::create_upload(&app.var, &id, &req.name, data) {
+        Ok(meta) => {
+            app_log(&format!(
+                "已上传附件（session={} id={} name={} size={} category={}）",
+                id, meta.id, meta.name, meta.size, meta.category
+            ));
+            Json(json!({"ok": true, "attachment": meta})).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_download_attachment(
+    State(app): State<Arc<AppState>>,
+    AxPath((id, aid)): AxPath<(String, String)>,
+) -> Response {
+    let Some((meta, path)) = crate::attachments::read_file(&app.var, &id, &aid) else {
+        return json_err(StatusCode::NOT_FOUND, "附件不存在或已删除");
+    };
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("读取附件失败：{e}")),
+    };
+    let mut headers = HeaderMap::new();
+    // Always serve as an opaque download: prevents HTML/SVG active content from running
+    // under the fnOS origin if a user opens the URL directly.
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let fallback: String = meta
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '(' | ')') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cd = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback,
+        rfc5987_encode(&meta.name)
+    );
+    match HeaderValue::from_str(&cd) {
+        Ok(v) => {
+            headers.insert(header::CONTENT_DISPOSITION, v);
+        }
+        Err(_) => {
+            headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+        }
+    }
+    (headers, bytes).into_response()
+}
+
+async fn api_delete_attachment(
+    State(app): State<Arc<AppState>>,
+    AxPath((id, aid)): AxPath<(String, String)>,
+) -> Response {
+    match crate::attachments::delete_upload(&app.var, &id, &aid) {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn api_patch_session(
     State(app): State<Arc<AppState>>,
     AxPath(id): AxPath<String>,
@@ -2439,7 +2571,8 @@ async fn handle_ws_client_msg(app: &Arc<AppState>, sess: &Arc<Session>, v: Value
             let message = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
             let behavior = v.get("behavior").and_then(|b| b.as_str());
             let images = v.get("images").cloned();
-            if let Err(e) = session::send_prompt(app, sess, message, behavior, images.as_ref()).await {
+            let attachments = v.get("attachments").cloned();
+            if let Err(e) = session::send_prompt(app, sess, message, behavior, images.as_ref(), attachments.as_ref()).await {
                 let key = app.current_key();
                 let msg = mask_secret(&e, key.as_deref().unwrap_or(""));
                 session::emit(sess, json!({"type": "error", "message": msg, "scope": "prompt"}));

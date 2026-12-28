@@ -11,7 +11,8 @@
 - **会话**：流式回复、工具调用折叠卡、关闭页面任务不中断、重连 `get_messages` 重建历史、空闲回收、服务重启后 `--session <file>` 续聊。
 - **运维**：cgroup v2 内存/CPU 限额（默认 3 GiB / 2 核；在设置中修改后**立即写入所有运行中会话的 cgroup 并实时生效**，无需重启或等待下一条消息；新会话同样生效）、回合结束 `chown -R --from=root:root cczhao12:Users <cwd>`（带路径防呆）、`audit.log` 审计（20 MiB 轮转、自动脱敏 Key）。
 - **服务商与模型**：不内置任何预留/占位服务商预设。每个服务商统一配置**一个 API 地址 + 一个 API Key**，其下可添加多个模型（各自独立保存模型 ID、上下文窗口、最大输出）；同一模型只能对应一个链接和一个 API，重复链接或重复模型会被拒绝。切换模型后新的请求按所选模型及所属服务商配置启动/重建 Ling 子进程，并在 Ling 侧一次性注册该服务商下全部模型。旧版扁平 `models[]` / 单模型 `config.json` 与 `secrets/models/*.key`、`secrets/api_key` 自动迁移到 `providers[]` 与 `secrets/providers/<id>.key`（0600，目录 0700）。API Key 不会出现在命令行、日志、审计或前端响应中。
-- **图片附件**：任务输入框支持三种添加方式——点击图片按钮选择文件、`Ctrl+V` 粘贴剪贴板图片（焦点不在输入框也生效）、直接拖入页面；添加后显示缩略预览，可逐张移除；发送时随任务作为 Ling prompt 的 `images` 提交并在对话中展示图片附件。最多 4 张；PNG / JPEG / WebP / GIF 且约 5MB 以内直接提交；超过约 5MB 的图片或 BMP / AVIF / SVG 等格式会在浏览器自动降采样并压缩为 PNG/JPEG 后提交（原始文件上限 30MB）。非图片文件会给出明确提示。
+- **多格式附件**：任务输入框统一通过「添加附件」（点击选择 / `Ctrl+V` 粘贴 / 拖入页面）添加文件，覆盖文档（pdf/doc/docx/odt/rtf/epub）、表格（xls/xlsx/ods/csv/tsv）、演示文稿（ppt/pptx/odp）、文本与代码（txt/md/json/yaml/xml/html/css/js/ts/py/go/rs/c/cpp/java/sh/sql/Makefile 等）、常见图片（png/jpg/webp/gif/bmp/svg/avif/heic 等）、音频（mp3/wav/flac/aac/ogg/m4a/opus 等）、视频（mp4/mov/webm/mkv/avi 等）、压缩包（zip/tar/gz/7z/rar/zst 等）以及未知类型文件（归类为「文件」）。单个文件上限 50 MB，单条消息最多 8 个文件（每会话上限 200 个 / 500 MB）。选择后立即上传并显示状态（上传中百分比 / 已就绪 / 失败可重试 / 可移除）；发送时后端校验附件归属与路径并生成 `[附件清单]` 清单块追加到用户消息，告知 Ling 各文件的服务器绝对路径供工具读取处理，UI 解析清单渲染为附件卡片（名称、类别、大小、下载、文本/代码可在线预览；不可预览格式明确标注「不可预览」并提示将作为文件附件提交给模型）。文件保存于 `var/uploads/<session>/<id>__<name>`（文件与元数据 0600、目录 0700），通过 `/api/sessions/<sid>/attachments` 上传、`/api/sessions/<sid>/attachments/<aid>` 下载/删除，下载统一 `application/octet-stream` + `nosniff` + `attachment`；会话删除时自动清理。拒绝可执行程序扩展名（exe/dll/msi/so/dylib 等）与伪装成普通文件的 PE/ELF/Mach-O 魔数内容、空文件与非法 Base64；文件名清洗防路径穿越。
+- **图片附件（保留）**：图片仍走原内联视觉链路——`Ctrl+V` 粘贴图片、拖入或通过附件按钮选择图片后显示缩略图（最多 4 张），PNG/JPEG/WebP/GIF 且约 5MB 以内直接提交；超过约 5MB 或 BMP/AVIF/SVG 等由浏览器自动降采样压缩为 PNG/JPEG 后作为 Ling prompt 的 `images` 提交，并在对话中展示图片缩略图（HEIC 等浏览器不可解码格式转入文件附件）。
 - **任务输入**：任务对话框支持图片附件、`Enter` 发送、`Shift+Enter` 换行、运行中 `steer` 插话或 `followUp` 排队。
 - **安全边界**：正式模式只监听 `${TRIM_APPDEST}/app.sock`（权限 0666 供网关连接）；所有请求必须带 `X-Trim-Userid` 且 `X-Trim-Isadmin: true`（仅管理员）；WebSocket 校验同源 `Origin`。
 
@@ -42,6 +43,7 @@ lingcode-fnos/
 |---|---|
 | `config.json` | `providers[]` 服务商列表：每项 `id/name/base_url/models[]`，`models[]` 每项 `id/name/model/context_window/max_tokens`；`active_provider_id`、`active_model_id`；旧版顶层模型字段（`provider_preset/base_url/model/context_window/max_tokens`）作为当前模型镜像保留；工作目录、chown 目标、cgroup 限额、审批超时、空闲回收 |
 | `secrets/providers/<id>.key` | 每个服务商统一的 API Key（目录 0700、文件 0600）；旧版 `secrets/models/<model>.key` / `secrets/api_key` 仅在首次迁移时读取并写入服务商 Key，之后清空 Key 不会被旧文件回填 |
+| `uploads/<session-id>/` | 多格式附件文件 `<aid>__<safe-name>` 与 `<aid>.meta.json`（目录 0700、文件 0600）；随会话删除自动清理 |
 | `permission-mode` | 单行 `off/auto/smart/strict`，缺失时创建为 `off` |
 | `rules.json` | 规则与白名单（默认 6 条精简内置规则：`rm -rf`、写系统路径、`.ssh`、下载管道执行、改系统目录权限、磁盘破坏操作） |
 | `sessions.json`、`sessions/` | 会话元数据；Ling 原生 session JSONL（`<ISO时间>_<uuid>.jsonl`） |
@@ -123,7 +125,7 @@ bash scripts/build-fpk.sh \
 ### 首次使用
 
 1. 打开桌面「LingCode 编程助手」图标 → ⚙ 设置 → 「模型」分区：先点击「添加服务商」填写服务商名称（可选）、API 地址、API Key 和首个模型；保存后在服务商下继续「添加模型」并调整上下文/最大输出。每个服务商仅维护一个链接与一个 Key，模型列表支持「设为当前 / 编辑 / 保存并测试 / 删除」。顶栏模型胶囊按服务商分组快速切换当前模型。
-2. 任务输入框可直接 `Ctrl+V` 粘贴图片（任意焦点）、点击图片图标选择文件或拖入图片；大图（>5MB）与 BMP 等格式自动压缩/转换后添加；最多 4 张，缩略预览可逐张移除，发送后随任务提交。
+2. 任务输入框点击回形针按钮选择文件、`Ctrl+V` 粘贴（图片或文件，任意焦点）或拖入；可混合添加图片与文档、表格、演示、文本/代码、音视频、压缩包等，上传完成即可发送；发送后消息内显示附件卡片（文本/代码可预览，其余可下载并标注「不可预览」），图片继续显示缩略图。
 3. 默认权限为「关闭模式」；需要审批时在顶栏切到 自动 / 智能 / 严格。
 4. 高级规则在设置弹窗「高级规则」分区，仅自动/智能/严格模式生效。
 

@@ -294,6 +294,7 @@ pub async fn delete_session(app: &Arc<AppState>, id: &str) -> Result<(), String>
             }
         }
     }
+    crate::attachments::remove_session_dir(&app.var, id);
     persist_sessions(app).await?;
     Ok(())
 }
@@ -1340,21 +1341,77 @@ fn normalize_prompt_images(images: Option<&Value>) -> Result<Option<Vec<Value>>,
     Ok(Some(out))
 }
 
+fn normalize_attachment_ids(v: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "attachments 必须是附件 ID 数组".to_string())?;
+    if arr.len() > crate::attachments::MAX_FILES_PER_PROMPT {
+        return Err(format!(
+            "一次最多附加 {} 个文件",
+            crate::attachments::MAX_FILES_PER_PROMPT
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let id = match item {
+            Value::String(s) => s.trim().to_string(),
+            Value::Object(o) => o
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            _ => String::new(),
+        };
+        if id.is_empty() {
+            return Err(format!("第 {} 个附件 ID 无效", i + 1));
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
 pub async fn send_prompt(
     app: &Arc<AppState>,
     session: &Arc<Session>,
     message: &str,
     behavior: Option<&str>,
     images: Option<&Value>,
+    attachments: Option<&Value>,
 ) -> Result<(), String> {
     let normalized_images = normalize_prompt_images(images)?;
     let has_images = normalized_images.is_some();
-    if message.trim().is_empty() && !has_images {
+    let file_ids = normalize_attachment_ids(attachments)?;
+    let resolved_files = if file_ids.is_empty() {
+        Vec::new()
+    } else {
+        crate::attachments::resolve_for_prompt(&app.var, &session.id, &file_ids)?
+    };
+    let has_files = !resolved_files.is_empty();
+    if message.trim().is_empty() && !has_images && !has_files {
         return Err("消息不能为空".into());
     }
     if message.len() > 512 * 1024 {
         return Err("消息过长（上限 512KB）".into());
     }
+    // The file manifest block is appended to the prompt text so Ling learns each file's
+    // server path (it can read/process them with tools) and the web UI can render cards.
+    let effective_message = if has_files {
+        let block = crate::attachments::build_prompt_block(&resolved_files);
+        if message.trim().is_empty() {
+            block.trim_start().to_string()
+        } else {
+            format!("{}{}", message.trim_end(), block)
+        }
+    } else {
+        message.to_string()
+    };
     ensure_proc(app, session).await?;
 
     let (busy_before, stdin, title_update) = {
@@ -1369,11 +1426,13 @@ pub async fn send_prompt(
             p.stdin.clone(),
             if need_title {
                 if message.trim().is_empty() {
-                    Some(if has_images {
-                        "图片任务".to_string()
+                    if let Some((fm, _)) = resolved_files.first() {
+                        Some(fm.name.chars().take(40).collect::<String>())
+                    } else if has_images {
+                        Some("图片任务".to_string())
                     } else {
-                        "新会话".to_string()
-                    })
+                        Some("新会话".to_string())
+                    }
                 } else {
                     Some(make_title(message))
                 }
@@ -1384,7 +1443,7 @@ pub async fn send_prompt(
     };
 
     let id = format!("srv-prompt-{}", uuid::Uuid::new_v4());
-    let mut payload = json!({"id": id, "type": "prompt", "message": message});
+    let mut payload = json!({"id": id, "type": "prompt", "message": effective_message});
     if let Some(imgs) = normalized_images {
         payload["images"] = Value::Array(imgs);
     }
